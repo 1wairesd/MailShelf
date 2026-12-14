@@ -3,6 +3,11 @@ node_modules/
 dist/
 dist-electron/
 release/
+
+# Tauri / Rust build output
+src-tauri/target/
+src-tauri/gen/
+
 *.db
 *.db-shm
 *.db-wal
