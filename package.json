@@ -29,8 +29,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "uuid": "^9.0.1"
+    "@tauri-apps/api": "^2.0.0"
   },
   "devDependencies": {
     "@tanstack/react-virtual": "^3.2.0",
@@ -39,6 +38,7 @@
     "@types/react": "^18.2.48",
     "@types/react-dom": "^18.2.18",
     "@types/uuid": "^9.0.7",
+    "uuid": "^9.0.1",
     "@typescript-eslint/eslint-plugin": "^6.19.1",
     "@typescript-eslint/parser": "^6.19.1",
     "@vitejs/plugin-react": "^4.2.1",

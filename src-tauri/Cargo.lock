@@ -2308,7 +2308,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "getrandom 0.2.17",
- "hmac 0.12.1",
  "keyring",
  "log",
  "open",

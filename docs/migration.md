@@ -220,8 +220,12 @@ Ported to Rust (inline `#[cfg(test)]` modules across `src-tauri/src/`):
   legacy DB compatibility, interrupted/repeated data migration.
 
 The existing vitest suite (`tests/unit/*`) is kept as the behavioural
-specification and continues to pass against the retained `electron/` reference
-implementation until the transition window closes.
+specification of the legacy `electron/` reference implementation. It is fully
+isolated from the product: `electron/` is excluded from `tsconfig.json` and
+from the Vite/Tauri build, no release workflow runs vitest, and the shipped
+dependencies contain nothing from it (`uuid` lives in devDependencies only).
+The production test suite is the Rust one (`cargo test` in `src-tauri/`).
+See [`tests/README.md`](../tests/README.md).
 
 ## 13. Risks & known limitations
 
