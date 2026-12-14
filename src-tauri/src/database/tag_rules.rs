@@ -35,16 +35,16 @@ pub fn parse_db_date(s: &str) -> DateTime<Utc> {
 }
 
 fn has_tz_offset(s: &str) -> bool {
-    // Matches /[+-]\d{2}:\d{2}$/ — check last 6 chars are a numeric offset.
+    // Matches /[+-]\d{2}:\d{2}$/ — in "...+02:00" the sign sits 6 chars from
+    // the end and the colon 3 chars from the end.
     let bytes = s.as_bytes();
     bytes.len() >= 6
-        && bytes[bytes.len() - 6] == b':'
+        && (bytes[bytes.len() - 6] == b'+' || bytes[bytes.len() - 6] == b'-')
+        && bytes[bytes.len() - 5].is_ascii_digit()
+        && bytes[bytes.len() - 4].is_ascii_digit()
         && bytes[bytes.len() - 3] == b':'
-        && bytes[bytes.len() - 6..bytes.len() - 3]
-            .iter()
-            .all(u8::is_ascii_digit)
-        && bytes[bytes.len() - 3..].iter().all(u8::is_ascii_digit)
-        && (bytes[bytes.len() - 7] == b'+' || bytes[bytes.len() - 7] == b'-')
+        && bytes[bytes.len() - 2].is_ascii_digit()
+        && bytes[bytes.len() - 1].is_ascii_digit()
 }
 
 /// Most recent past UTC midnight (≤ now) where UTC day-of-month === target_day.
@@ -60,11 +60,13 @@ pub fn last_occurrence_day_of_month(now: DateTime<Utc>, target_day: u32) -> Date
         // day() >= target_day guarantees the day exists in this month.
         midnight(today.with_day(target_day).expect("day within month"))
     } else {
-        let last_day_prev_month = (today - TimeDelta::days(1)).day();
-        let prev_month_date = today - TimeDelta::days(1);
+        // Day 0 of the current month is the last day of the previous month
+        // (same trick as TS `new Date(Date.UTC(y, m, 0))`).
+        let prev_month_last = today.with_day(1).expect("day 1 always exists") - TimeDelta::days(1);
+        let last_day = prev_month_last.day();
         midnight(
-            prev_month_date
-                .with_day(target_day.min(last_day_prev_month))
+            prev_month_last
+                .with_day(target_day.min(last_day))
                 .expect("day within previous month"),
         )
     }
@@ -410,4 +412,481 @@ impl TagRulesRepository {
 /// day_of_week); clamp defensively for hand-edited databases.
 fn target_u32(value: i32) -> u32 {
     value.max(0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::SecondsFormat;
+
+    use super::*;
+    use crate::models::AccountStatus;
+
+    fn iso(dt: DateTime<Utc>) -> String {
+        dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    }
+
+    // ─── parse_db_date ────────────────────────────────────────────────────────
+
+    #[test]
+    fn parses_sqlite_datetime_as_utc() {
+        assert_eq!(
+            iso(parse_db_date("2025-01-01 07:00:00")),
+            "2025-01-01T07:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn parses_iso_with_z_as_is() {
+        assert_eq!(
+            iso(parse_db_date("2025-06-15T12:34:56.000Z")),
+            "2025-06-15T12:34:56.000Z"
+        );
+    }
+
+    #[test]
+    fn parses_iso_with_offset_as_is() {
+        assert_eq!(
+            iso(parse_db_date("2025-06-15T12:00:00+02:00")),
+            "2025-06-15T10:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn round_trips_rfc3339_millis() {
+        let value = "2025-03-10T08:09:10.123Z";
+        assert_eq!(iso(parse_db_date(value)), value);
+    }
+
+    #[test]
+    fn garbage_falls_back_to_epoch() {
+        assert_eq!(iso(parse_db_date("not-a-date")), "1970-01-01T00:00:00.000Z");
+    }
+
+    // ─── last_occurrence_day_of_month ─────────────────────────────────────────
+
+    #[test]
+    fn day_of_month_today_is_target() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_month(now, 15)),
+            "2025-05-15T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_month_target_passed() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_month(now, 1)),
+            "2025-05-01T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_month_target_ahead_reaches_previous_month() {
+        let now = utc(2025, 5, 1, 6, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_month(now, 20)),
+            "2025-04-20T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_month_wraps_january_to_december() {
+        let now = utc(2025, 1, 5, 0, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_month(now, 28)),
+            "2024-12-28T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_month_clamps_to_previous_month_length() {
+        // Target 31, previous month (Feb 2025) has 28 days.
+        let now = utc(2025, 3, 10, 0, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_month(now, 31)),
+            "2025-02-28T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_month_always_lands_on_midnight() {
+        let now = utc(2025, 7, 9, 23, 59, 59);
+        let result = last_occurrence_day_of_month(now, 9);
+        assert_eq!(result.format("%H:%M:%S").to_string(), "00:00:00");
+    }
+
+    // ─── last_occurrence_day_of_week ──────────────────────────────────────────
+
+    // 2025-05-15 is a Thursday (UTC day-of-week = 4, Sunday = 0).
+
+    #[test]
+    fn day_of_week_today_is_target() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_week(now, 4)),
+            "2025-05-15T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_week_earlier_this_week() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        // Monday = 1, three days back.
+        assert_eq!(
+            iso(last_occurrence_day_of_week(now, 1)),
+            "2025-05-12T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_week_ahead_reaches_previous_week() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        // Saturday = 6, ahead this week -> last Saturday.
+        assert_eq!(
+            iso(last_occurrence_day_of_week(now, 6)),
+            "2025-05-10T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn day_of_week_sunday_target() {
+        let now = utc(2025, 5, 15, 18, 0, 0);
+        assert_eq!(
+            iso(last_occurrence_day_of_week(now, 0)),
+            "2025-05-11T00:00:00.000Z"
+        );
+    }
+
+    // ─── run() firing guard (port of tag-rule-firing.test.ts) ─────────────────
+
+    fn test_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrations::migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn insert_account(conn: &Connection, id: &str, status: &str, tags: &str, updated_at: &str) {
+        conn.execute(
+            "INSERT INTO accounts (id, email, password, provider, notes, tags, status, created_at, updated_at) \
+             VALUES (?1, ?2, '', 'gmail', '', ?3, ?4, ?5, ?5)",
+            params![id, format!("{id}@example.com"), tags, status, updated_at],
+        )
+        .unwrap();
+    }
+
+    fn days_ago(n: i64) -> String {
+        iso(Utc::now() - TimeDelta::days(n))
+    }
+
+    #[test]
+    fn after_days_fires_for_old_accounts_only() {
+        let conn = test_db();
+        insert_account(&conn, "a-old", "active", "[]", &days_ago(40));
+        insert_account(&conn, "a-new", "active", "[]", &days_ago(5));
+
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::AfterDays,
+                trigger_value: 30,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rule_id, rule.id);
+        assert_eq!(results[0].affected, 1);
+
+        let old_status: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = 'a-old'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let new_status: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = 'a-new'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(old_status, "exhausted");
+        assert_eq!(new_status, "active");
+    }
+
+    #[test]
+    fn disabled_rules_are_ignored_and_never_stamped() {
+        let conn = test_db();
+        insert_account(&conn, "a", "active", "[]", &days_ago(100));
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::AfterDays,
+                trigger_value: 1,
+                enabled: Some(false),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert!(results.is_empty());
+
+        let last_run: Option<String> = conn
+            .query_row(
+                "SELECT last_run_at FROM tag_rules WHERE id = ?1",
+                params![rule.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(last_run.is_none());
+    }
+
+    #[test]
+    fn tag_filter_fires_only_for_tagged_accounts_and_tolerates_bad_json() {
+        let conn = test_db();
+        insert_account(&conn, "a-vip", "active", r#"["vip","work"]"#, &days_ago(10));
+        insert_account(&conn, "a-plain", "active", r#"["work"]"#, &days_ago(10));
+        insert_account(&conn, "a-bad", "active", "not-json", &days_ago(10));
+
+        TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::Tag,
+                tag: Some("vip".to_string()),
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::AfterDays,
+                trigger_value: 1,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results[0].affected, 1);
+
+        let vip: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = 'a-vip'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let plain: String = conn
+            .query_row(
+                "SELECT status FROM accounts WHERE id = 'a-plain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vip, "exhausted");
+        assert_eq!(plain, "active");
+    }
+
+    #[test]
+    fn calendar_rule_does_not_double_fire_within_the_period() {
+        let conn = test_db();
+        insert_account(&conn, "a", "active", "[]", &days_ago(90));
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::DayOfMonth,
+                trigger_value: 1,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        // Simulate "already ran this period": stamp last_run_at with now.
+        let stamp = iso(Utc::now());
+        conn.execute(
+            "UPDATE tag_rules SET last_run_at = ?1 WHERE id = ?2",
+            params![stamp, rule.id],
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results[0].affected, 0);
+
+        // The guard must NOT re-stamp when it skips the period.
+        let stored: String = conn
+            .query_row(
+                "SELECT last_run_at FROM tag_rules WHERE id = ?1",
+                params![rule.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, stamp);
+
+        let status: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "active");
+    }
+
+    #[test]
+    fn calendar_rule_fires_once_and_stamps() {
+        let conn = test_db();
+        insert_account(&conn, "a", "active", "[]", &days_ago(30));
+        let today_dow = Utc::now().weekday().num_days_from_sunday() as i32;
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::DayOfWeek,
+                trigger_value: today_dow,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results[0].affected, 1);
+
+        let last_run: Option<String> = conn
+            .query_row(
+                "SELECT last_run_at FROM tag_rules WHERE id = ?1",
+                params![rule.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            last_run.is_some(),
+            "genuine evaluation must stamp last_run_at"
+        );
+    }
+
+    #[test]
+    fn account_updated_after_occurrence_is_skipped_but_period_is_stamped() {
+        let conn = test_db();
+        // Touched "now" — after today's UTC midnight occurrence.
+        insert_account(&conn, "a-fresh", "active", "[]", &iso(Utc::now()));
+        let today_dow = Utc::now().weekday().num_days_from_sunday() as i32;
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::DayOfWeek,
+                trigger_value: today_dow,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results[0].affected, 0);
+
+        let last_run: Option<String> = conn
+            .query_row(
+                "SELECT last_run_at FROM tag_rules WHERE id = ?1",
+                params![rule.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(last_run.is_some(), "evaluated period must be stamped");
+    }
+
+    #[test]
+    fn run_forced_clears_the_guard_and_fires() {
+        let conn = test_db();
+        insert_account(&conn, "a", "active", "[]", &days_ago(90));
+        let rule = TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::All,
+                tag: None,
+                group_id: None,
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::DayOfMonth,
+                trigger_value: 1,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+        // Would normally block this period.
+        conn.execute(
+            "UPDATE tag_rules SET last_run_at = ?1 WHERE id = ?2",
+            params![iso(Utc::now()), rule.id],
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run_forced(&conn).unwrap();
+        assert_eq!(results[0].affected, 1);
+
+        let status: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "exhausted");
+    }
+
+    #[test]
+    fn group_filter_uses_membership() {
+        let conn = test_db();
+        conn.execute("INSERT INTO groups (id, name, color, position, created_at, updated_at) VALUES ('g1', 'Team', '#6366f1', 0, '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z')", []).unwrap();
+        insert_account(&conn, "a-member", "active", "[]", &days_ago(10));
+        insert_account(&conn, "a-outsider", "active", "[]", &days_ago(10));
+        conn.execute(
+            "INSERT INTO account_groups (account_id, group_id) VALUES ('a-member', 'g1')",
+            [],
+        )
+        .unwrap();
+
+        TagRulesRepository::create(
+            &conn,
+            &CreateTagRuleInput {
+                filter_type: TagRuleFilterType::Group,
+                tag: None,
+                group_id: Some("g1".to_string()),
+                from_status: AccountStatus::Active,
+                to_status: AccountStatus::Exhausted,
+                trigger: TagRuleTrigger::AfterDays,
+                trigger_value: 1,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let results = TagRulesRepository::run(&conn).unwrap();
+        assert_eq!(results[0].affected, 1);
+        let outsider: String = conn
+            .query_row(
+                "SELECT status FROM accounts WHERE id = 'a-outsider'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outsider, "active");
+    }
 }

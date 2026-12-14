@@ -123,6 +123,15 @@ impl CryptoStore {
             }
         }
     }
+
+    /// Test-only constructor: a store backed by a fixed key, so repository
+    /// tests don't depend on OS keychain availability.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(key: [u8; 32]) -> Self {
+        Self {
+            key: Some(Zeroizing::new(key.to_vec())),
+        }
+    }
 }
 
 impl CryptoProvider for CryptoStore {
@@ -300,4 +309,112 @@ fn random_bytes(len: usize) -> Result<Vec<u8>> {
     getrandom::getrandom(&mut buf)
         .map_err(|_| AppError::Crypto("System randomness unavailable".into()))?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trip tests use a fixed key so they don't depend on OS keychain
+    /// availability (DPAPI / login keychain / PBKDF2 fallback).
+    fn store() -> CryptoStore {
+        CryptoStore::new_for_test([7u8; 32])
+    }
+
+    #[test]
+    fn recovers_a_simple_plaintext() {
+        let s = store();
+        let ct = s.encrypt("hunter2").unwrap().unwrap();
+        assert_eq!(s.decrypt(Some(&ct)).unwrap().as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn recovers_unicode_and_special_characters() {
+        let s = store();
+        let secret = "пароль🔐 with \"quotes\", commas, and\nnewlines";
+        let ct = s.encrypt(secret).unwrap().unwrap();
+        assert_eq!(s.decrypt(Some(&ct)).unwrap().as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn produces_documented_iv_tag_ciphertext_format() {
+        let s = store();
+        let ct = s.encrypt("abc").unwrap().unwrap();
+        let parts: Vec<&str> = ct.split(':').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(BASE64.decode(parts[0]).unwrap().len(), IV_LENGTH);
+        assert_eq!(BASE64.decode(parts[1]).unwrap().len(), AUTH_TAG_LENGTH);
+    }
+
+    #[test]
+    fn uses_a_fresh_iv_each_call() {
+        let s = store();
+        let a = s.encrypt("same-input").unwrap().unwrap();
+        let b = s.encrypt("same-input").unwrap().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(s.decrypt(Some(&a)).unwrap(), s.decrypt(Some(&b)).unwrap());
+    }
+
+    #[test]
+    fn empty_plaintext_encrypts_to_none() {
+        let s = store();
+        assert_eq!(s.encrypt("").unwrap(), None);
+    }
+
+    #[test]
+    fn decrypting_none_or_empty_returns_none() {
+        let s = store();
+        assert_eq!(s.decrypt(None).unwrap(), None);
+        assert_eq!(s.decrypt(Some("")).unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_plaintext_passes_through_unchanged() {
+        let s = store();
+        assert_eq!(
+            s.decrypt(Some("legacy-plaintext-password"))
+                .unwrap()
+                .as_deref(),
+            Some("legacy-plaintext-password")
+        );
+    }
+
+    #[test]
+    fn tampered_auth_tag_returns_none_not_error() {
+        let s = store();
+        let ct = s.encrypt("tamper-me").unwrap().unwrap();
+        let mut parts: Vec<String> = ct.split(':').map(str::to_string).collect();
+        parts[1] = BASE64.encode([0u8; AUTH_TAG_LENGTH]);
+        assert_eq!(s.decrypt(Some(&parts.join(":"))).unwrap(), None);
+    }
+
+    #[test]
+    fn wrong_length_iv_or_tag_returns_none() {
+        let s = store();
+        let short_iv = BASE64.encode([0u8; 4]); // not 12 bytes
+        let short_tag = BASE64.encode([0u8; 4]); // not 16 bytes
+        let data = BASE64.encode(b"x");
+        assert_eq!(
+            s.decrypt(Some(&format!("{short_iv}:{short_tag}:{data}")))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn wrong_key_cannot_decrypt() {
+        let ct = CryptoStore::new_for_test([1u8; 32])
+            .encrypt("secret")
+            .unwrap()
+            .unwrap();
+        let other = CryptoStore::new_for_test([2u8; 32]);
+        assert_eq!(other.decrypt(Some(&ct)).unwrap(), None);
+    }
+
+    #[test]
+    fn store_without_key_reports_not_ready() {
+        let empty = CryptoStore { key: None };
+        assert!(empty.encrypt("x").is_err());
+        assert!(empty.decrypt(Some("y")).is_err());
+    }
 }

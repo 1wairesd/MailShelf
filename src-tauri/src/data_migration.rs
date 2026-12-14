@@ -46,6 +46,12 @@ pub fn legacy_data_dir() -> Option<PathBuf> {
 /// Migrate Electron data into `target_dir` (the Tauri app data dir).
 /// Safe to call on every startup.
 pub fn migrate(target_dir: &Path) -> Result<()> {
+    migrate_from(target_dir, legacy_data_dir().as_deref())
+}
+
+/// [`migrate`] with the legacy directory injected — lets tests run against a
+/// fake Electron userData dir without touching the real one.
+fn migrate_from(target_dir: &Path, legacy: Option<&Path>) -> Result<()> {
     fs::create_dir_all(target_dir)?;
 
     let marker = target_dir.join(MARKER_FILE);
@@ -53,7 +59,7 @@ pub fn migrate(target_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let Some(legacy) = legacy_data_dir() else {
+    let Some(legacy) = legacy else {
         write_marker(&marker)?;
         return Ok(());
     };
@@ -120,5 +126,127 @@ fn copy_database(src: &Path, target: &Path) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mailshelf-dmig-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Build a legacy Electron-style dir: a real migrated SQLite DB plus the
+    /// three sidecar files the migration copies.
+    fn seed_legacy() -> PathBuf {
+        let legacy = unique_dir("legacy");
+        let db_path = legacy.join(DB_FILE);
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::database::migrations::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email) VALUES ('acc-1', 'legacy@example.com')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        fs::write(legacy.join("settings.json"), b"{}").unwrap();
+        fs::write(legacy.join("master.key"), b"fake-key-blob").unwrap();
+        fs::write(legacy.join("salt.bin"), b"0123456789abcdef").unwrap();
+        legacy
+    }
+
+    #[test]
+    fn copies_db_and_sidecars_then_writes_marker() {
+        let legacy = seed_legacy();
+        let target = unique_dir("target");
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+
+        assert!(target.join(DB_FILE).exists());
+        assert!(target.join("settings.json").exists());
+        assert!(target.join("master.key").exists());
+        assert!(target.join("salt.bin").exists());
+        assert!(target.join(MARKER_FILE).exists());
+
+        // The copied database is a valid, queryable SQLite file.
+        let conn = rusqlite::Connection::open(target.join(DB_FILE)).unwrap();
+        let email: String = conn
+            .query_row("SELECT email FROM accounts WHERE id = 'acc-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(email, "legacy@example.com");
+
+        fs::remove_dir_all(&legacy).ok();
+        fs::remove_dir_all(&target).ok();
+    }
+
+    #[test]
+    fn second_run_is_a_no_op() {
+        let legacy = seed_legacy();
+        let target = unique_dir("target");
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+        // Mutate the migrated master.key; a re-run must not touch it.
+        let key_path = target.join("master.key");
+        fs::write(&key_path, b"user-edited").unwrap();
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+        assert_eq!(fs::read(&key_path).unwrap(), b"user-edited");
+
+        fs::remove_dir_all(&legacy).ok();
+        fs::remove_dir_all(&target).ok();
+    }
+
+    #[test]
+    fn existing_target_files_are_not_overwritten() {
+        let legacy = seed_legacy();
+        let target = unique_dir("target");
+        fs::write(target.join("settings.json"), b"keep-me").unwrap();
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+        // settings.json already existed -> legacy version not copied over it.
+        assert_eq!(fs::read(target.join("settings.json")).unwrap(), b"keep-me");
+        // But the missing files were still copied.
+        assert!(target.join(DB_FILE).exists());
+
+        fs::remove_dir_all(&legacy).ok();
+        fs::remove_dir_all(&target).ok();
+    }
+
+    #[test]
+    fn no_legacy_dir_still_writes_marker() {
+        let target = unique_dir("target");
+        migrate_from(&target, None).unwrap();
+        assert!(target.join(MARKER_FILE).exists());
+        assert!(!target.join(DB_FILE).exists());
+        fs::remove_dir_all(&target).ok();
+    }
+
+    #[test]
+    fn legacy_dir_is_never_modified_or_deleted() {
+        let legacy = seed_legacy();
+        let target = unique_dir("target");
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+
+        // All legacy source files remain intact.
+        assert!(legacy.join(DB_FILE).exists());
+        assert!(legacy.join("master.key").exists());
+        assert!(legacy.join("settings.json").exists());
+
+        fs::remove_dir_all(&legacy).ok();
+        fs::remove_dir_all(&target).ok();
     }
 }

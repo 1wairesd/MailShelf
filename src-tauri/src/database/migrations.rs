@@ -157,3 +157,195 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+    }
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+    }
+
+    #[test]
+    fn fresh_db_creates_all_core_tables() {
+        let conn = fresh_db();
+        let names = table_names(&conn);
+        for table in [
+            "accounts",
+            "tag_rules",
+            "groups",
+            "account_groups",
+            "accounts_fts",
+        ] {
+            assert!(names.contains(&table.to_string()), "missing table {table}");
+        }
+    }
+
+    #[test]
+    fn fresh_db_has_single_create_columns() {
+        let conn = fresh_db();
+        let rule_cols = columns(&conn, "tag_rules");
+        assert!(rule_cols.contains(&"filter_type".to_string()));
+        assert!(rule_cols.contains(&"group_id".to_string()));
+        assert!(rule_cols.contains(&"last_run_at".to_string()));
+        assert!(columns(&conn, "accounts").contains(&"archived_at".to_string()));
+    }
+
+    #[test]
+    fn fresh_db_records_latest_version() {
+        let conn = fresh_db();
+        assert_eq!(user_version(&conn), LATEST_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn filter_type_check_constraint_is_enforced() {
+        let conn = fresh_db();
+        let result = conn.execute(
+            "INSERT INTO tag_rules (id, filter_type, from_status, to_status, trigger, trigger_value) \
+             VALUES ('x', 'bogus', 'active', 'dead', 'after_days', 1)",
+            [],
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let before = {
+            let mut n = table_names(&conn);
+            n.sort();
+            n
+        };
+
+        migrate(&mut conn).unwrap();
+        let mut after = table_names(&conn);
+        after.sort();
+        assert_eq!(before, after);
+        assert_eq!(user_version(&conn), LATEST_SCHEMA_VERSION);
+    }
+
+    /// Seeds a database shaped like a real shipped v1.0.x install: tables
+    /// exist, user_version is 0, tag_rules lacks filter_type/group_id and
+    /// accounts lacks archived_at, with pre-existing user data.
+    fn seed_legacy_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE accounts (
+              id TEXT PRIMARY KEY, email TEXT NOT NULL, password TEXT NOT NULL DEFAULT '',
+              provider TEXT NOT NULL DEFAULT 'gmail', notes TEXT NOT NULL DEFAULT '',
+              tags TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active',
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+              last_used_at TEXT
+            );
+            CREATE TABLE tag_rules (
+              id TEXT PRIMARY KEY, tag TEXT NOT NULL, from_status TEXT NOT NULL,
+              to_status TEXT NOT NULL, trigger TEXT NOT NULL, trigger_value INTEGER NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now')), last_run_at TEXT
+            );
+            INSERT INTO accounts (id, email) VALUES ('acc-1', 'legacy@example.com');
+            INSERT INTO tag_rules (id, tag, from_status, to_status, trigger, trigger_value)
+            VALUES ('rule-1', 'vip', 'active', 'dead', 'after_days', 30);
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_db_upgrade_preserves_data() {
+        let mut conn = seed_legacy_db();
+        // Preconditions: old shape, version 0.
+        assert!(!columns(&conn, "tag_rules").contains(&"filter_type".to_string()));
+        assert_eq!(user_version(&conn), 0);
+
+        migrate(&mut conn).unwrap();
+
+        let rule_cols = columns(&conn, "tag_rules");
+        assert!(rule_cols.contains(&"filter_type".to_string()));
+        assert!(rule_cols.contains(&"group_id".to_string()));
+        assert!(columns(&conn, "accounts").contains(&"archived_at".to_string()));
+        assert_eq!(user_version(&conn), LATEST_SCHEMA_VERSION);
+
+        // Existing rows preserved; migrated columns get their defaults.
+        let email: String = conn
+            .query_row("SELECT email FROM accounts WHERE id = 'acc-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(email, "legacy@example.com");
+        let filter_type: String = conn
+            .query_row(
+                "SELECT filter_type FROM tag_rules WHERE id = 'rule-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(filter_type, "tag");
+    }
+
+    #[test]
+    fn fts5_mirror_stays_in_sync() {
+        let conn = fresh_db();
+        conn.execute(
+            "INSERT INTO accounts (id, email, password, provider, notes, tags, status, created_at, updated_at) \
+             VALUES ('a1', 'findme@example.com', '', 'gmail', 'note', '[]', 'active', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM accounts_fts WHERE accounts_fts MATCH '\"findme\"*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        // UPDATE trigger re-indexes.
+        conn.execute(
+            "UPDATE accounts SET email = 'changed@example.com' WHERE id = 'a1'",
+            [],
+        )
+        .unwrap();
+        let stale: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM accounts_fts WHERE accounts_fts MATCH '\"findme\"*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0);
+    }
+}

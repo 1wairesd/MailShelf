@@ -220,3 +220,189 @@ pub fn normalize_update_tag_rule(input: UpdateTagRuleInput) -> Result<UpdateTagR
 
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{
+        AccountFilters, AccountStatus, CreateGroupInput, CreateTagRuleInput, TagRuleFilterType,
+        TagRuleTrigger, UpdateGroupInput, UpdateTagRuleInput,
+    };
+
+    use super::*;
+
+    // ─── Accounts ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn rejects_empty_and_overlong_email() {
+        assert!(validate_create_account("  ", None).is_err());
+        let long = "a".repeat(321);
+        assert!(validate_create_account(&long, None).is_err());
+        assert!(validate_create_account("ok@example.com", None).is_ok());
+    }
+
+    #[test]
+    fn rejects_overlong_notes() {
+        let notes = "x".repeat(10_001);
+        assert!(validate_create_account("a@example.com", Some(&notes)).is_err());
+        assert!(validate_update_account(Some(&notes)).is_err());
+    }
+
+    #[test]
+    fn valid_ids_drops_blanks() {
+        let ids = vec!["a".to_string(), "  ".to_string(), "b".to_string()];
+        assert_eq!(valid_ids(ids), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn normalize_filters_drops_invalid_status_and_truncates() {
+        let filters = AccountFilters {
+            search: Some("x".repeat(300)),
+            status: Some("all".to_string()), // invalid -> dropped
+            provider: Some("p".repeat(80)),
+            tags: Some((0..30).map(|i| i.to_string()).collect()),
+            group_id: Some("".to_string()), // empty -> dropped
+            sort_by: None,
+            sort_order: None,
+        };
+        let out = normalize_filters(filters);
+        assert_eq!(out.search.unwrap().chars().count(), 200);
+        assert_eq!(out.status, None);
+        assert_eq!(out.provider.unwrap().chars().count(), 50);
+        assert_eq!(out.tags.unwrap().len(), 20);
+        assert_eq!(out.group_id, None);
+    }
+
+    #[test]
+    fn normalize_filters_keeps_valid_status() {
+        let filters = AccountFilters {
+            status: Some("dead".to_string()),
+            ..Default::default()
+        };
+        let out = normalize_filters(filters);
+        assert_eq!(out.status, Some("dead".to_string()));
+    }
+
+    // ─── Groups ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn group_color_must_be_hex() {
+        let bad = CreateGroupInput {
+            name: "A".to_string(),
+            color: Some("red".to_string()),
+            position: None,
+        };
+        assert!(validate_create_group(&bad).is_err());
+        let good = CreateGroupInput {
+            name: "A".to_string(),
+            color: Some("#abc123".to_string()),
+            position: None,
+        };
+        assert!(validate_create_group(&good).is_ok());
+    }
+
+    #[test]
+    fn group_name_required_and_length_capped() {
+        let blank = CreateGroupInput {
+            name: "   ".to_string(),
+            color: None,
+            position: None,
+        };
+        assert!(validate_create_group(&blank).is_err());
+        let long = CreateGroupInput {
+            name: "x".repeat(101),
+            color: None,
+            position: None,
+        };
+        assert!(validate_create_group(&long).is_err());
+    }
+
+    #[test]
+    fn update_group_validates_color_when_present() {
+        let bad = UpdateGroupInput {
+            color: Some("#zzz".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_update_group(&bad).is_err());
+        assert!(validate_update_group(&Default::default()).is_ok());
+    }
+
+    // ─── Tag rules ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn trigger_value_ranges_enforced() {
+        assert!(validate_trigger_value(TagRuleTrigger::AfterDays, 0).is_err());
+        assert!(validate_trigger_value(TagRuleTrigger::AfterDays, 3651).is_err());
+        assert!(validate_trigger_value(TagRuleTrigger::AfterDays, 30).is_ok());
+        assert!(validate_trigger_value(TagRuleTrigger::DayOfMonth, 29).is_err());
+        assert!(validate_trigger_value(TagRuleTrigger::DayOfMonth, 28).is_ok());
+        assert!(validate_trigger_value(TagRuleTrigger::DayOfWeek, 7).is_err());
+        assert!(validate_trigger_value(TagRuleTrigger::DayOfWeek, 0).is_ok());
+    }
+
+    fn tag_rule(
+        filter_type: TagRuleFilterType,
+        tag: Option<&str>,
+        group_id: Option<&str>,
+    ) -> CreateTagRuleInput {
+        CreateTagRuleInput {
+            filter_type,
+            tag: tag.map(str::to_string),
+            group_id: group_id.map(str::to_string),
+            from_status: AccountStatus::Active,
+            to_status: AccountStatus::Exhausted,
+            trigger: TagRuleTrigger::AfterDays,
+            trigger_value: 30,
+            enabled: Some(true),
+        }
+    }
+
+    #[test]
+    fn normalize_create_tag_requires_tag_for_tag_filter() {
+        assert!(normalize_create_tag_rule(tag_rule(TagRuleFilterType::Tag, None, None)).is_err());
+        let out = normalize_create_tag_rule(tag_rule(TagRuleFilterType::Tag, Some(" VIP "), None))
+            .unwrap();
+        assert_eq!(out.tag.as_deref(), Some("vip"));
+        assert_eq!(out.group_id, None);
+    }
+
+    #[test]
+    fn normalize_create_tag_requires_group_for_group_filter() {
+        assert!(normalize_create_tag_rule(tag_rule(TagRuleFilterType::Group, None, None)).is_err());
+        let out = normalize_create_tag_rule(tag_rule(TagRuleFilterType::Group, None, Some("g1")))
+            .unwrap();
+        assert_eq!(out.group_id.as_deref(), Some("g1"));
+        assert_eq!(out.tag.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn normalize_update_tag_rule_lowercases_tag() {
+        let out = normalize_update_tag_rule(UpdateTagRuleInput {
+            tag: Some("  MIXED ".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(out.tag.as_deref(), Some("mixed"));
+    }
+
+    #[test]
+    fn normalize_update_tag_rule_rejects_blank_tag() {
+        let out = normalize_update_tag_rule(UpdateTagRuleInput {
+            tag: Some("   ".to_string()),
+            ..Default::default()
+        });
+        assert!(out.is_err());
+    }
+
+    #[test]
+    fn normalize_update_tag_rule_all_clears_tag_and_group() {
+        let out = normalize_update_tag_rule(UpdateTagRuleInput {
+            filter_type: Some(TagRuleFilterType::All),
+            tag: Some("leftover".to_string()),
+            group_id: Some(Some("g".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(out.tag.as_deref(), Some(""));
+        assert_eq!(out.group_id, Some(None));
+    }
+}

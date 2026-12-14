@@ -660,3 +660,351 @@ fn param_refs(values: &[String]) -> Vec<&(dyn rusqlite::types::ToSql + '_)> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use crate::crypto::CryptoStore;
+    use crate::models::{AccountFilters, AccountStatus, CreateAccountInput, SortField, SortOrder};
+
+    use super::{super::migrations, AccountRepository, TagMode};
+
+    fn test_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn crypto() -> CryptoStore {
+        CryptoStore::new_for_test([9u8; 32])
+    }
+
+    fn input(email: &str, password: Option<&str>, tags: &[&str]) -> CreateAccountInput {
+        CreateAccountInput {
+            email: email.to_string(),
+            password: password.map(str::to_string),
+            provider: None,
+            notes: None,
+            tags: Some(tags.iter().map(|t| t.to_string()).collect()),
+            status: None,
+        }
+    }
+
+    // ─── CRUD ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn create_persists_and_decrypts_password() {
+        let conn = test_db();
+        let account = AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("hunter2"), &[]),
+        )
+        .unwrap();
+        assert!(!account.id.is_empty());
+
+        let loaded = AccountRepository::get_by_id(&conn, &crypto(), &account.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.password, "hunter2");
+        assert_eq!(loaded.email, "a@example.com");
+    }
+
+    #[test]
+    fn password_is_encrypted_at_rest() {
+        let conn = test_db();
+        AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("hunter2"), &[]),
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        // iv:tag:ct wire format, never the plaintext.
+        assert_eq!(stored.split(':').count(), 3);
+        assert!(!stored.contains("hunter2"));
+    }
+
+    #[test]
+    fn absent_password_stores_empty_string() {
+        let conn = test_db();
+        let account =
+            AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[]))
+                .unwrap();
+        let stored: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "");
+        let loaded = AccountRepository::get_by_id(&conn, &crypto(), &account.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.password, "");
+    }
+
+    #[test]
+    fn email_is_trimmed_and_lowercased() {
+        let conn = test_db();
+        let account =
+            AccountRepository::create(&conn, &crypto(), &input("  MIXED@Example.COM ", None, &[]))
+                .unwrap();
+        assert_eq!(account.email, "mixed@example.com");
+    }
+
+    #[test]
+    fn update_overwrites_supplied_fields() {
+        let conn = test_db();
+        let account = AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("pw"), &["x"]),
+        )
+        .unwrap();
+
+        let updated = AccountRepository::update(
+            &conn,
+            &crypto(),
+            &account.id,
+            &crate::models::UpdateAccountInput {
+                email: Some("new@example.com".to_string()),
+                password: Some("newpw".to_string()),
+                tags: Some(vec!["y".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(updated.email, "new@example.com");
+        assert_eq!(updated.password, "newpw");
+        assert_eq!(updated.tags, vec!["y".to_string()]);
+    }
+
+    #[test]
+    fn update_missing_returns_none() {
+        let conn = test_db();
+        let result =
+            AccountRepository::update(&conn, &crypto(), "nope", &Default::default()).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn delete_reports_whether_row_existed() {
+        let conn = test_db();
+        let account =
+            AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[]))
+                .unwrap();
+        assert!(AccountRepository::delete(&conn, &account.id).unwrap());
+        assert!(!AccountRepository::delete(&conn, &account.id).unwrap());
+    }
+
+    // ─── Bulk operations ──────────────────────────────────────────────────────
+
+    #[test]
+    fn bulk_update_status_changes_only_listed_ids() {
+        let conn = test_db();
+        let a = AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[]))
+            .unwrap();
+        let b = AccountRepository::create(&conn, &crypto(), &input("b@example.com", None, &[]))
+            .unwrap();
+
+        let changed = AccountRepository::bulk_update_status(
+            &conn,
+            std::slice::from_ref(&a.id),
+            AccountStatus::Dead,
+        )
+        .unwrap();
+        assert_eq!(changed, 1);
+        let status_a: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = ?1", [&a.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let status_b: String = conn
+            .query_row("SELECT status FROM accounts WHERE id = ?1", [&b.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status_a, "dead");
+        assert_eq!(status_b, "active");
+    }
+
+    #[test]
+    fn bulk_update_tag_add_then_remove() {
+        let mut conn = test_db();
+        let a = AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[]))
+            .unwrap();
+
+        let added = AccountRepository::bulk_update_tag(
+            &mut conn,
+            std::slice::from_ref(&a.id),
+            "vip",
+            TagMode::Add,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let tags: String = conn
+            .query_row("SELECT tags FROM accounts WHERE id = ?1", [&a.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tags, r#"["vip"]"#);
+
+        // Adding the same tag again is a no-op.
+        let again = AccountRepository::bulk_update_tag(
+            &mut conn,
+            std::slice::from_ref(&a.id),
+            "vip",
+            TagMode::Add,
+        )
+        .unwrap();
+        assert_eq!(again, 0);
+
+        let removed = AccountRepository::bulk_update_tag(
+            &mut conn,
+            std::slice::from_ref(&a.id),
+            "vip",
+            TagMode::Remove,
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        let tags: String = conn
+            .query_row("SELECT tags FROM accounts WHERE id = ?1", [&a.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tags, "[]");
+    }
+
+    // ─── Search / filters ────────────────────────────────────────────────────
+
+    #[test]
+    fn search_finds_account_by_email_token() {
+        let conn = test_db();
+        AccountRepository::create(&conn, &crypto(), &input("findme@example.com", None, &[]))
+            .unwrap();
+        AccountRepository::create(&conn, &crypto(), &input("other@example.com", None, &[]))
+            .unwrap();
+
+        let filters = AccountFilters {
+            search: Some("findme".to_string()),
+            ..Default::default()
+        };
+        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].email, "findme@example.com");
+    }
+
+    #[test]
+    fn filter_by_status_narrows_results() {
+        let conn = test_db();
+        AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[])).unwrap();
+        let b = AccountRepository::create(&conn, &crypto(), &input("b@example.com", None, &[]))
+            .unwrap();
+        AccountRepository::bulk_update_status(&conn, &[b.id], AccountStatus::Dead).unwrap();
+
+        let filters = AccountFilters {
+            status: Some("dead".to_string()),
+            ..Default::default()
+        };
+        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].email, "b@example.com");
+    }
+
+    #[test]
+    fn sort_by_email_ascending() {
+        let conn = test_db();
+        AccountRepository::create(&conn, &crypto(), &input("z@example.com", None, &[])).unwrap();
+        AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[])).unwrap();
+
+        let filters = AccountFilters {
+            sort_by: Some(SortField::Email),
+            sort_order: Some(SortOrder::Asc),
+            ..Default::default()
+        };
+        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        let emails: Vec<&str> = results.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, vec!["a@example.com", "z@example.com"]);
+    }
+
+    // ─── Stats / tags ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn stats_counts_each_status() {
+        let conn = test_db();
+        AccountRepository::create(&conn, &crypto(), &input("a@example.com", None, &[])).unwrap();
+        let b = AccountRepository::create(&conn, &crypto(), &input("b@example.com", None, &[]))
+            .unwrap();
+        AccountRepository::bulk_update_status(&conn, &[b.id], AccountStatus::Archived).unwrap();
+
+        let stats = AccountRepository::get_stats(&conn).unwrap();
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.active, 1);
+        assert_eq!(stats.archived, 1);
+    }
+
+    #[test]
+    fn tags_and_counts_aggregates_tags() {
+        let conn = test_db();
+        AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", None, &["vip", "ops"]),
+        )
+        .unwrap();
+        AccountRepository::create(&conn, &crypto(), &input("b@example.com", None, &["vip"]))
+            .unwrap();
+
+        let result = AccountRepository::get_tags_and_counts(&conn).unwrap();
+        assert_eq!(result.all_tags, vec!["ops".to_string(), "vip".to_string()]);
+        assert_eq!(result.tag_counts["vip"], 2);
+        assert_eq!(result.tag_counts["ops"], 1);
+    }
+
+    // ─── Import / export ──────────────────────────────────────────────────────
+
+    #[test]
+    fn import_regenerates_ids_and_returns_count() {
+        let mut conn = test_db();
+        let accounts = vec![
+            input("a@example.com", Some("pw"), &[]),
+            input("b@example.com", Some("pw"), &[]),
+        ];
+        let count = AccountRepository::import(&mut conn, &crypto(), &accounts).unwrap();
+        assert_eq!(count, 2);
+
+        let all = AccountRepository::export_all(&conn, &crypto()).unwrap();
+        assert_eq!(all.len(), 2);
+        // Passwords survive the round trip.
+        assert!(all.iter().all(|a| a.password == "pw"));
+    }
+
+    #[test]
+    fn export_csv_includes_header_and_rows() {
+        let conn = test_db();
+        AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("pw"), &["vip"]),
+        )
+        .unwrap();
+        let (csv, count) = AccountRepository::export_csv(&conn, &crypto()).unwrap();
+        assert_eq!(count, 1);
+        assert!(csv.starts_with("id,email,password,"));
+        assert!(csv.contains("a@example.com"));
+        assert!(csv.contains("vip"));
+    }
+
+    #[test]
+    fn csv_escape_guards_formula_injection() {
+        assert_eq!(super::csv_escape("=CMD()"), "'=CMD()");
+        assert_eq!(super::csv_escape("+1"), "'+1");
+        assert_eq!(super::csv_escape("@x"), "'@x");
+        // Plain values are untouched; commas/quotes get quoted.
+        assert_eq!(super::csv_escape("plain"), "plain");
+        assert_eq!(super::csv_escape("a,b"), "\"a,b\"");
+    }
+}

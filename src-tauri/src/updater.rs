@@ -249,3 +249,41 @@ pub fn install() -> Result<()> {
     open::that(&url).map_err(|e| AppError::Http(e.to_string()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use super::compare_versions;
+
+    #[test]
+    fn detects_newer_and_older() {
+        assert_eq!(compare_versions("1.0.1", "1.0.0"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0", "1.0.1"), Ordering::Less);
+        assert_eq!(compare_versions("2.0.0", "1.9.9"), Ordering::Greater);
+    }
+
+    #[test]
+    fn equal_versions_compare_equal() {
+        assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
+    }
+
+    #[test]
+    fn missing_segments_treated_as_zero() {
+        assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1", "1.0.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn leading_v_and_whitespace_are_ignored_by_callers() {
+        // compare_versions itself trims each numeric segment.
+        assert_eq!(compare_versions("1.0.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions(" 1.0.0 ", "1.0.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn non_numeric_segments_are_skipped() {
+        // "0-beta" fails to parse and is dropped, so [1,0,0-beta] ~ [1,0].
+        assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), Ordering::Equal);
+    }
+}

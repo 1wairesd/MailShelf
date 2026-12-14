@@ -193,3 +193,146 @@ impl GroupsRepository {
         Ok(count)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use crate::crypto::CryptoStore;
+    use crate::database::accounts::AccountRepository;
+    use crate::models::{CreateAccountInput, CreateGroupInput, UpdateGroupInput};
+
+    use super::{super::migrations, GroupsRepository};
+
+    fn test_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn crypto() -> CryptoStore {
+        CryptoStore::new_for_test([3u8; 32])
+    }
+
+    fn make_account(conn: &Connection, email: &str) -> String {
+        AccountRepository::create(
+            conn,
+            &crypto(),
+            &CreateAccountInput {
+                email: email.to_string(),
+                password: None,
+                provider: None,
+                notes: None,
+                tags: None,
+                status: None,
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    fn group(name: &str) -> CreateGroupInput {
+        CreateGroupInput {
+            name: name.to_string(),
+            color: None,
+            position: None,
+        }
+    }
+
+    #[test]
+    fn create_assigns_default_color_and_incrementing_position() {
+        let conn = test_db();
+        let g1 = GroupsRepository::create(&conn, &group("Team A")).unwrap();
+        let g2 = GroupsRepository::create(&conn, &group("Team B")).unwrap();
+        assert_eq!(g1.color, "#6366f1");
+        assert_eq!(g1.position, 0);
+        assert_eq!(g2.position, 1);
+    }
+
+    #[test]
+    fn get_all_orders_by_position() {
+        let conn = test_db();
+        GroupsRepository::create(&conn, &group("A")).unwrap();
+        GroupsRepository::create(&conn, &group("B")).unwrap();
+        let all = GroupsRepository::get_all(&conn).unwrap();
+        let names: Vec<&str> = all.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn update_changes_name_and_color() {
+        let conn = test_db();
+        let g = GroupsRepository::create(&conn, &group("A")).unwrap();
+        let updated = GroupsRepository::update(
+            &conn,
+            &g.id,
+            &UpdateGroupInput {
+                name: Some("Renamed".to_string()),
+                color: Some("#ff0000".to_string()),
+                position: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.color, "#ff0000");
+    }
+
+    #[test]
+    fn update_missing_returns_none() {
+        let conn = test_db();
+        let result = GroupsRepository::update(&conn, "nope", &Default::default()).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn add_remove_and_count_memberships() {
+        let mut conn = test_db();
+        let g = GroupsRepository::create(&conn, &group("A")).unwrap();
+        let a1 = make_account(&conn, "a1@example.com");
+        let a2 = make_account(&conn, "a2@example.com");
+
+        let added =
+            GroupsRepository::add_accounts(&mut conn, &g.id, &[a1.clone(), a2.clone()]).unwrap();
+        assert_eq!(added, 2);
+        // Re-adding the same memberships is ignored.
+        let dup =
+            GroupsRepository::add_accounts(&mut conn, &g.id, std::slice::from_ref(&a1)).unwrap();
+        assert_eq!(dup, 0);
+
+        let counts = GroupsRepository::get_counts(&conn).unwrap();
+        assert_eq!(counts[&g.id], 2);
+
+        let removed =
+            GroupsRepository::remove_accounts(&mut conn, &g.id, std::slice::from_ref(&a1)).unwrap();
+        assert_eq!(removed, 1);
+        let groups_of_a1 = GroupsRepository::get_account_groups(&conn, &a1).unwrap();
+        assert!(groups_of_a1.is_empty());
+    }
+
+    #[test]
+    fn move_accounts_replaces_membership() {
+        let mut conn = test_db();
+        let g1 = GroupsRepository::create(&conn, &group("A")).unwrap();
+        let g2 = GroupsRepository::create(&conn, &group("B")).unwrap();
+        let a = make_account(&conn, "a@example.com");
+
+        GroupsRepository::add_accounts(&mut conn, &g1.id, std::slice::from_ref(&a)).unwrap();
+        GroupsRepository::move_accounts(&mut conn, Some(&g2.id), std::slice::from_ref(&a)).unwrap();
+
+        let groups_of_a = GroupsRepository::get_account_groups(&conn, &a).unwrap();
+        assert_eq!(groups_of_a, vec![g2.id.clone()]);
+    }
+
+    #[test]
+    fn move_to_none_ungroups() {
+        let mut conn = test_db();
+        let g = GroupsRepository::create(&conn, &group("A")).unwrap();
+        let a = make_account(&conn, "a@example.com");
+        GroupsRepository::add_accounts(&mut conn, &g.id, std::slice::from_ref(&a)).unwrap();
+
+        GroupsRepository::move_accounts(&mut conn, None, std::slice::from_ref(&a)).unwrap();
+        let groups_of_a = GroupsRepository::get_account_groups(&conn, &a).unwrap();
+        assert!(groups_of_a.is_empty());
+    }
+}
