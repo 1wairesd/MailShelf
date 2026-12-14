@@ -90,12 +90,25 @@ pub fn run() {
 
 fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
-    let data_dir = app.path().app_data_dir()?;
+    let (data_dir, isolated) = resolve_data_dir(app)?;
 
-    // One-time migration from the Electron app's userData directory.
-    // Failure here must not block startup — the app can run on an empty DB
-    // and the migration retries on the next start (idempotent by design).
-    if let Err(err) = data_migration::migrate(&data_dir) {
+    if isolated {
+        // Keep the WebView2 browser profile inside the isolated directory too,
+        // so an automated run leaves nothing under the real user profile. This
+        // env var is read by the WebView2 loader directly (not a known folder),
+        // so it reliably redirects the browser data.
+        let wv2 = data_dir.join("webview2");
+        let _ = std::fs::create_dir_all(&wv2);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2);
+    }
+
+    // One-time migration from the Electron app's userData directory. Failure
+    // here must not block startup — the app can run on an empty DB and the
+    // migration retries on the next start (idempotent by design). Under an
+    // isolated profile we NEVER read the real legacy dir unless the caller
+    // explicitly points MAILSHELF_LEGACY_DIR at a synthetic fixture.
+    let legacy = migration_legacy_dir(isolated);
+    if let Err(err) = data_migration::migrate_with_legacy(&data_dir, legacy.as_deref()) {
         log::error!("[Migration] Failed: {err}");
     }
 
@@ -134,6 +147,45 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Where the app keeps `mailshelf.db` / `master.key` / `settings.json`.
+///
+/// Production always uses Tauri's `app_data_dir()` (a Windows *known folder*
+/// resolved via `SHGetKnownFolderPath`). `MAILSHELF_DATA_DIR` forces a fully
+/// isolated directory for automated runtime and migration tests. This seam is
+/// necessary because overriding `APPDATA`/`LOCALAPPDATA` in a child process
+/// environment does NOT redirect those known folders — an env-only approach
+/// still writes to the real user profile. The variable is unset in production,
+/// so behaviour is byte-for-byte identical and no security control is relaxed
+/// (capabilities, CSP and crypto are untouched).
+fn resolve_data_dir(
+    app: &App,
+) -> std::result::Result<(std::path::PathBuf, bool), Box<dyn std::error::Error>> {
+    if let Some(dir) = std::env::var_os("MAILSHELF_DATA_DIR") {
+        if !dir.is_empty() {
+            let path = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&path)?;
+            log::warn!("[MailShelf] Using isolated data dir: {}", path.display());
+            return Ok((path, true));
+        }
+    }
+    Ok((app.path().app_data_dir()?, false))
+}
+
+/// The legacy Electron directory to migrate from.
+///
+/// A normal launch auto-detects the real `%APPDATA%/MailShelf` (etc.). An
+/// isolated launch never does — it migrates only when `MAILSHELF_LEGACY_DIR`
+/// explicitly supplies a synthetic fixture, guaranteeing a test run cannot read
+/// real user data even if the machine has it.
+fn migration_legacy_dir(isolated: bool) -> Option<std::path::PathBuf> {
+    if isolated {
+        return std::env::var_os("MAILSHELF_LEGACY_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+    }
+    data_migration::legacy_data_dir()
+}
+
 /// Creates the main window in Rust so title-bar behaviour can differ per
 /// platform (Electron used `frame: false` + `titleBarStyle: hiddenInset`).
 fn create_main_window(app: &mut App) -> tauri::Result<()> {
@@ -170,9 +222,10 @@ mod startup_tests {
     //! production bootstrap used by [`setup`] — `CryptoStore::init` followed by
     //! `database::open` (which applies the schema migrations) — against an
     //! isolated temporary directory. It never touches a real user profile or
-    //! the legacy Electron data dir (it does not call `data_migration::migrate`,
-    //! which reads `%APPDATA%`). Together with the `data_migration` unit tests
-    //! this proves the on-disk startup path and post-restart persistence.
+    //! the legacy Electron data dir (migration is driven by
+    //! `migrate_with_legacy` with an injected/absent fixture, never the
+    //! auto-detected `%APPDATA%`). Together with the `data_migration` unit
+    //! tests this proves the on-disk startup path and post-restart persistence.
 
     use std::fs;
     use std::path::PathBuf;
@@ -260,5 +313,27 @@ mod startup_tests {
         assert_eq!(fs::read(&key).unwrap(), b"not-a-valid-key");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn isolated_launch_never_reads_the_real_legacy_dir() {
+        // Safety guarantee for automated runs: an isolated launch returns no
+        // legacy directory unless MAILSHELF_LEGACY_DIR is set explicitly, so it
+        // can never read (or migrate) a real user's Electron profile.
+        std::env::remove_var("MAILSHELF_LEGACY_DIR");
+        assert_eq!(
+            super::migration_legacy_dir(true),
+            None,
+            "isolated run must not auto-detect the real legacy dir"
+        );
+
+        let fixture = std::env::temp_dir().join("mailshelf-fixture-dir");
+        std::env::set_var("MAILSHELF_LEGACY_DIR", &fixture);
+        assert_eq!(
+            super::migration_legacy_dir(true),
+            Some(fixture),
+            "an explicit fixture must be honoured"
+        );
+        std::env::remove_var("MAILSHELF_LEGACY_DIR");
     }
 }

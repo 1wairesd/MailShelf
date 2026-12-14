@@ -43,14 +43,16 @@ pub fn legacy_data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Migrate Electron data into `target_dir` (the Tauri app data dir).
-/// Safe to call on every startup.
-pub fn migrate(target_dir: &Path) -> Result<()> {
-    migrate_from(target_dir, legacy_data_dir().as_deref())
+/// Migrate Electron data into `target_dir` (the Tauri app data dir), reading
+/// the legacy directory from the platform default. Safe to call every startup.
+///
+/// `legacy` is supplied explicitly by the isolated runtime/test path so a run
+/// can migrate a synthetic fixture without ever reading the real user profile.
+pub fn migrate_with_legacy(target_dir: &Path, legacy: Option<&Path>) -> Result<()> {
+    migrate_from(target_dir, legacy)
 }
 
-/// [`migrate`] with the legacy directory injected — lets tests run against a
-/// fake Electron userData dir without touching the real one.
+/// Idempotent, crash-safe core migration with the legacy directory injected.
 fn migrate_from(target_dir: &Path, legacy: Option<&Path>) -> Result<()> {
     fs::create_dir_all(target_dir)?;
 
