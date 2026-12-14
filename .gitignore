@@ -8,6 +8,14 @@ release/
 src-tauri/target/
 src-tauri/gen/
 
+# Signing keys must NEVER be committed (temp test keys live here; production keys
+# live only in the release secret store — see docs/SIGNING.md)
+src-tauri/keys/
+*.key
+*.p8
+*.p12
+*.pem
+
 # Isolated git worktrees (e.g. the Electron baseline used for verification)
 .worktrees/
 

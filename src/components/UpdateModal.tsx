@@ -61,7 +61,7 @@ export function UpdateModal({ open, onClose, status, info, onCheck, onInstall }:
           {status === 'available' && (
             <div>
               <p className="text-sm font-medium text-shelf-text">Update available — v{info.version}</p>
-              <p className="text-xs text-shelf-text-muted mt-1">Downloading in the background…</p>
+              <p className="text-xs text-shelf-text-muted mt-1">The update is verified before it is installed. Click Install to download and apply it.</p>
             </div>
           )}
           {status === 'downloading' && (
@@ -106,17 +106,17 @@ export function UpdateModal({ open, onClose, status, info, onCheck, onInstall }:
           Close
         </Button>
 
-        {status === 'downloaded' ? (
+        {(status === 'available' || status === 'downloaded') ? (
           <Button size="sm" onClick={onInstall} className="gap-1.5">
             <RotateCcw size={13} />
-            Restart & Install
+            {status === 'downloaded' ? 'Restart & Install' : 'Install'}
           </Button>
         ) : (
           <Button
             variant="outline"
             size="sm"
             onClick={onCheck}
-            disabled={status === 'checking' || status === 'downloading' || status === 'available'}
+            disabled={status === 'checking' || status === 'downloading'}
             className="gap-1.5"
           >
             <RefreshCw size={13} className={cn(status === 'checking' && 'animate-spin')} />

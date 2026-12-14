@@ -22,14 +22,11 @@ pub fn app_open_external(url: String) -> Result<()> {
 }
 
 /// Manual update check for the Settings page (no events emitted — the result
-/// is rendered inline, matching `app:checkForUpdates`).
+/// is rendered inline, matching `app:checkForUpdates`). Uses the official signed
+/// Tauri updater; the manifest is fetched over https and verified.
 #[tauri::command]
 pub async fn app_check_for_updates(app: AppHandle) -> Result<UpdateCheckResult> {
-    let version = app.package_info().version.to_string();
-    let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::updater::check(&app2, &version))
-        .await
-        .map_err(|e| AppError::Task(e.to_string()))
+    Ok(crate::updater::check(&app).await)
 }
 
 /// Update check that also emits the renderer events
@@ -37,17 +34,14 @@ pub async fn app_check_for_updates(app: AppHandle) -> Result<UpdateCheckResult> 
 /// `updater:error`), matching `updater:check`.
 #[tauri::command]
 pub async fn updater_check(app: AppHandle) -> Result<UpdateCheckResult> {
-    let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::updater::check_and_emit(&app2))
-        .await
-        .map_err(|e| AppError::Task(e.to_string()))
+    Ok(crate::updater::check_and_emit(&app).await)
 }
 
-/// "Install" opens the release page — silent binary replacement is not
-/// implemented (see `updater.rs` module docs for why).
+/// Download the signed update, verify its minisign signature against the
+/// embedded public key, and install it. Verification is never bypassed.
 #[tauri::command]
-pub fn updater_install() -> Result<()> {
-    crate::updater::install()
+pub async fn updater_install(app: AppHandle) -> Result<()> {
+    crate::updater::install(&app).await
 }
 
 /// Crypto readiness for the frontend: "loaded" | "created" | "fallback" |

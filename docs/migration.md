@@ -170,16 +170,27 @@ On first Tauri launch:
 
 ## 10. Updater
 
-- The update **check** keeps using the GitHub Releases API (same as the current
-  `app:checkForUpdates`), honouring stable/beta channels, and emits the same
-  event names the frontend already listens to.
-- In-app silent install is **not** enabled in the first Tauri release: the
-  Electron `latest*.yml` update manifests are incompatible with Tauri's updater,
-  and Tauri's updater requires signing keys that are not part of this repo.
-  "Install" opens the GitHub release page instead. Existing release assets are
-  not modified; a future release can add a signed Tauri updater manifest
-  (`latest.json`) without breaking anything. This is a documented limitation,
-  not a disabled security check.
+- Uses the **official** `tauri-plugin-updater`. The Rust code builds the update
+  manifest endpoint from the user's channel setting (`updater.rs::endpoint_for`):
+  stable → `…/releases/latest/download/latest.json`,
+  beta → `…/releases/download/beta/beta.json` (rolling `beta` tag maintained by
+  the release workflow).
+- **Signature verification is mandatory and cannot be disabled**: every
+  downloaded installer is verified against the minisign public key embedded in
+  `tauri.conf.json` (`plugins.updater.pubkey`) before installation, and
+  endpoints are HTTPS-only. `bundle.createUpdaterArtifacts = true` makes the
+  build itself fail if no signing key is supplied.
+- Frontend contract unchanged: the same `updater:*` events drive `UpdateModal`;
+  "Install" now downloads (with `updater:download-progress`), verifies and runs
+  the signed installer instead of opening the release page.
+- On Windows the NSIS installer runs in `passive` mode and relaunches the app.
+  On macOS/Linux the verified payload is applied in place and the user
+  relaunches manually (documented UX limitation, not a security gap).
+- Signing key procedure (temp test key currently embedded — **must** be
+  replaced before a public release): see [`SIGNING.md`](./SIGNING.md), which
+  also documents how existing Electron users transition (the Electron
+  `electron-updater` feed is incompatible, so the move to Tauri is a one-time
+  manual install; data migrates automatically per §7).
 
 ## 11. Security configuration
 
@@ -211,10 +222,16 @@ implementation until the transition window closes.
 1. **macOS/Linux key migration is best-effort** — if the Electron keychain item
    cannot be read, the user gets a warning and must re-enter passwords (data is
    never destroyed; the legacy app remains available for manual key export).
-2. **No silent auto-install** in the first Tauri release (see §10).
+2. **Updater relaunch on macOS/Linux is manual** — the update is downloaded,
+   signature-verified and applied in place, but the user must restart the app
+   (Windows relaunches automatically; see §10).
 3. Electron users on old versions cannot auto-update into the Tauri build; the
-   release notes must instruct them to install the new build manually.
-4. FTS5 availability depends on the bundled SQLite build config — verified by
+   release notes must instruct them to install the new build manually (see
+   `SIGNING.md` — transition section).
+4. The public key currently embedded in `tauri.conf.json` is a **temp test
+   key**; releases signed with its private half must not be published to end
+   users (`SIGNING.md`).
+5. FTS5 availability depends on the bundled SQLite build config — verified by
    a dedicated test during CI.
 
 ## 14. Completion criteria

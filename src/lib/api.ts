@@ -205,9 +205,10 @@ const impl: Window['api'] = {
     install: () => { void invoke('updater_install').catch(console.warn) },
     onUpdateAvailable: (cb) => subscribe('updater:update-available', cb),
     onUpdateNotAvailable: (cb) => subscribe('updater:update-not-available', cb),
-    // Download progress / downloaded events are never emitted by the Tauri
-    // backend (no silent binary replacement — install opens the release page).
-    // Kept for API shape parity so existing components keep compiling.
+    // The official Tauri updater drives a signed download+install: it emits
+    // progress as bytes stream, then update-downloaded once the artifact's
+    // minisign signature is verified. On Windows the app then relaunches into
+    // the new installer automatically; on macOS/Linux the user relaunches.
     onDownloadProgress: (cb) => subscribe('updater:download-progress', cb),
     onUpdateDownloaded: (cb) => subscribe('updater:update-downloaded', cb),
     onError: (cb) => subscribe('updater:error', cb),

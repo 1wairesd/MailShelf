@@ -27,6 +27,7 @@ use crate::state::AppState;
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
         .invoke_handler(tauri::generate_handler![
             // Accounts
@@ -421,7 +422,11 @@ mod electron_migration_tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert!(ids.len() >= 6, "expected >=6 accounts (5 known + 1 WAL), got {}", ids.len());
+        assert!(
+            ids.len() >= 6,
+            "expected >=6 accounts (5 known + 1 WAL), got {}",
+            ids.len()
+        );
 
         // No row may be Unreadable; empty password -> Absent; else Value.
         let mut unreadable = 0;
@@ -438,8 +443,14 @@ mod electron_migration_tests {
                 other => panic!("unexpected reveal state: {other:?}"),
             }
         }
-        assert_eq!(unreadable, 0, "a decrypted-from-Electron password must never be Unreadable");
-        assert!(values >= 5, "expected >=5 decrypted passwords, got {values}");
+        assert_eq!(
+            unreadable, 0,
+            "a decrypted-from-Electron password must never be Unreadable"
+        );
+        assert!(
+            values >= 5,
+            "expected >=5 decrypted passwords, got {values}"
+        );
         assert_eq!(absent, 1, "exactly one account (dave) has no password");
 
         // 4. Cross-check exact plaintexts against the seed manifest.
@@ -453,7 +464,11 @@ mod electron_migration_tests {
                 assert_eq!(got.state, "absent", "empty password -> absent for {id}");
             } else {
                 assert_eq!(got.state, "value");
-                assert_eq!(got.password.as_deref(), Some(want), "password mismatch for {id}");
+                assert_eq!(
+                    got.password.as_deref(),
+                    Some(want),
+                    "password mismatch for {id}"
+                );
             }
         }
 
@@ -466,18 +481,37 @@ mod electron_migration_tests {
             .unwrap();
         assert_eq!(groups, 2, "both groups must migrate");
         assert_eq!(rules, 3, "all three tag rules must migrate");
-        assert!(target.join("settings.json").exists(), "settings.json must be copied");
+        assert!(
+            target.join("settings.json").exists(),
+            "settings.json must be copied"
+        );
 
         // 6. Source data files are byte-for-byte unchanged.
-        assert_eq!(sha_like(&read("mailshelf.db")), sha_like(&db_before), "legacy db changed");
-        assert_eq!(sha_like(&read("mailshelf.db-wal")), sha_like(&wal_before), "legacy wal changed");
-        assert_eq!(sha_like(&read("master.key")), sha_like(&key_before), "legacy key changed");
+        assert_eq!(
+            sha_like(&read("mailshelf.db")),
+            sha_like(&db_before),
+            "legacy db changed"
+        );
+        assert_eq!(
+            sha_like(&read("mailshelf.db-wal")),
+            sha_like(&wal_before),
+            "legacy wal changed"
+        );
+        assert_eq!(
+            sha_like(&read("master.key")),
+            sha_like(&key_before),
+            "legacy key changed"
+        );
 
         // 7. Idempotent re-run must be a no-op (marker present).
         let key_path = target.join("master.key");
         fs::write(&key_path, b"do-not-overwrite").unwrap();
         data_migration::migrate_with_legacy(&target, Some(&legacy)).unwrap();
-        assert_eq!(fs::read(&key_path).unwrap(), b"do-not-overwrite", "re-run must not clobber");
+        assert_eq!(
+            fs::read(&key_path).unwrap(),
+            b"do-not-overwrite",
+            "re-run must not clobber"
+        );
 
         drop(conn);
         fs::remove_dir_all(&target).ok();

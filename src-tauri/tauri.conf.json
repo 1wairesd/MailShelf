@@ -17,6 +17,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/icon.ico"
@@ -36,5 +37,15 @@
       }
     }
   },
-  "plugins": {}
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBCOTc2NzFFRUY2RUIyOTkKUldTWnNtN3ZIbWVYQy9HR2VTbmtxbHNSV2R4eTVLbTRjc21HY1Y4V2QwZzRvVjZFMXhtU3lPM1EK",
+      "endpoints": [
+        "https://github.com/1wairesd/MailShelf/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }

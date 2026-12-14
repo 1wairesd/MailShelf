@@ -392,7 +392,9 @@ pub(crate) fn recover_chromium_master_key(
     }
 
     if !blob.starts_with(b"v10") || blob.len() < V10_PREFIX + IV_LENGTH + AUTH_TAG_LENGTH {
-        return Err(AppError::Crypto("master.key is not a complete v10 blob".into()));
+        return Err(AppError::Crypto(
+            "master.key is not a complete v10 blob".into(),
+        ));
     }
     let nonce = &blob[V10_PREFIX..V10_PREFIX + IV_LENGTH];
     let sealed = &blob[V10_PREFIX + IV_LENGTH..]; // ciphertext || tag

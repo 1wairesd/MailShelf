@@ -1,21 +1,32 @@
-//! Update checking against the GitHub Releases API.
+//! MailShelf updater — the official Tauri signed updater.
 //!
-//! The Electron version used electron-updater with `latest*.yml` feeds. Those
-//! assets are incompatible with Tauri and the signing keys are not in the
-//! repository, so this implementation:
-//! - queries the GitHub API directly (stable → `/releases/latest`,
-//!   beta → first entry of `/releases`),
-//! - emits the SAME renderer events the frontend already listens to
-//!   (`updater:update-available`, `updater:update-not-available`,
-//!   `updater:error`),
-//! - never installs silently — `updater_install` opens the release page.
-//!   This is a documented limitation, not a disabled security check.
+//! Uses `tauri-plugin-updater`, which downloads a static JSON update manifest,
+//! fetches the platform artifact, and verifies its minisign signature against
+//! the public key embedded in `tauri.conf.json` (`plugins.updater.pubkey`)
+//! BEFORE anything is installed. Signature verification cannot be turned off
+//! from application code: there is no `dangerous_insecure_*` flag set here and
+//! the transport is always `https`.
+//!
+//! Release channels map to different GitHub Releases manifest URLs:
+//! - stable → `releases/latest/download/latest.json`
+//!   (GitHub resolves `latest` to the newest non-prerelease automatically)
+//! - beta   → `releases/download/beta/beta.json`
+//!   (a rolling `beta` tag that the release workflow force-moves to the newest
+//!   prerelease, so a fixed URL always points at the newest beta manifest)
+//!
+//! Platform behaviour on install:
+//! - Windows: `install()` launches the signed NSIS/MSI installer, which replaces
+//!   the app and relaunches it (updater `installMode = "passive"`).
+//! - macOS / Linux: the bundle is replaced in place and the user relaunches to
+//!   run the new version. That is a UX limitation, never a way to skip the
+//!   signature check (the bytes are already verified before this point).
 
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
-use tauri::{Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_updater::{Updater, UpdaterExt};
+use url::Url;
 
 use crate::error::{AppError, Result};
 use crate::models::{Channel, UpdateAvailablePayload, UpdateCheckResult, UpdaterErrorPayload};
@@ -23,156 +34,207 @@ use crate::state::AppState;
 
 /// GitHub owner/repo — mirrors the `repository` field in package.json.
 const OWNER_REPO: &str = "1wairesd/MailShelf";
-const USER_AGENT: &str = "MailShelf-UpdateCheck";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const RELEASES_BASE: &str = "https://api.github.com/repos";
+const RELEASES_PAGE: &str = "https://github.com/1wairesd/MailShelf/releases/latest";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Port of `compareVersions` from `electron/ipc/app.ts`.
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split('.')
-            .filter_map(|part| part.trim().parse::<u64>().ok())
-            .collect()
-    };
-    let pa = parse(a);
-    let pb = parse(b);
-
-    for i in 0..pa.len().max(pb.len()) {
-        let da = pa.get(i).copied().unwrap_or(0);
-        let db = pb.get(i).copied().unwrap_or(0);
-        if da != db {
-            return if da > db {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
+/// The static update-manifest endpoint for a release channel.
+pub fn endpoint_for(channel: Channel) -> Url {
+    let raw = match channel {
+        Channel::Stable => {
+            format!("https://github.com/{OWNER_REPO}/releases/latest/download/latest.json")
         }
-    }
-    Ordering::Equal
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent(USER_AGENT)
-        .build()
-}
-
-fn fetch_latest_release(channel: Channel) -> Result<serde_json::Value> {
-    let url = match channel {
-        Channel::Stable => format!("{RELEASES_BASE}/{OWNER_REPO}/releases/latest"),
-        // Beta: first entry of the releases list, which includes pre-releases.
-        Channel::Beta => format!("{RELEASES_BASE}/{OWNER_REPO}/releases?per_page=1"),
+        Channel::Beta => {
+            format!("https://github.com/{OWNER_REPO}/releases/download/beta/beta.json")
+        }
     };
-
-    let response = agent()
-        .get(&url)
-        .call()
-        .map_err(|e| AppError::Http(e.to_string()))?;
-    let body = response
-        .into_string()
-        .map_err(|e| AppError::Http(e.to_string()))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| AppError::Http(e.to_string()))?;
-    Ok(json)
+    // Both URLs are static literals known at compile time; parsing can never fail.
+    Url::parse(&raw).expect("static updater endpoint must parse")
 }
 
-/// Perform one update check and return the result the frontend displays.
-/// Network/parse failures are reported through the `error` field (Electron
-/// parity) rather than as IPC rejections.
-pub fn check(app: &tauri::AppHandle, current_version: &str) -> UpdateCheckResult {
-    let channel = app
-        .try_state::<AppState>()
+fn current_channel(app: &AppHandle) -> Channel {
+    app.try_state::<AppState>()
         .map(|state| crate::settings::get(&state.data_dir).updates.channel)
-        .unwrap_or(Channel::Stable);
+        .unwrap_or(Channel::Stable)
+}
 
-    let current = current_version.trim_start_matches('v');
+fn updater_for(app: &AppHandle, channel: Channel) -> Result<Updater> {
+    app.updater_builder()
+        .endpoints(vec![endpoint_for(channel)])
+        .map_err(|e| AppError::Http(e.to_string()))?
+        .build()
+        .map_err(|e| AppError::Http(e.to_string()))
+}
 
-    match fetch_latest_release(channel) {
-        Ok(release) => {
-            let tag = release
-                .get("tag_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if tag.is_empty() {
-                let message = release
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("No tag_name in response");
-                return error_result(current_version, message);
-            }
-
-            let latest = tag.trim_start_matches('v');
-            let has_update =
-                latest != current && compare_versions(latest, current) == Ordering::Greater;
-
-            UpdateCheckResult {
-                has_update,
-                current_version: format!("v{current}"),
-                latest_version: Some(format!("v{latest}")),
-                release_url: release
-                    .get("html_url")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| Some(format!("https://github.com/{OWNER_REPO}/releases/latest"))),
-                error: None,
-            }
-        }
-        Err(err) => error_result(current_version, &err.to_string()),
+fn version_tag(v: &str) -> String {
+    if v.starts_with('v') {
+        v.to_string()
+    } else {
+        format!("v{v}")
     }
 }
 
-fn error_result(current_version: &str, message: &str) -> UpdateCheckResult {
+fn error_result(current: &str, message: &str) -> UpdateCheckResult {
     UpdateCheckResult {
         has_update: false,
-        current_version: format!("v{}", current_version.trim_start_matches('v')),
+        current_version: version_tag(current),
         latest_version: None,
         release_url: None,
         error: Some(message.to_string()),
     }
 }
 
-/// Check and emit the renderer events the frontend listens for.
-/// Returns the check result so callers can forward it to the UI.
-pub fn check_and_emit(app: &tauri::AppHandle) -> UpdateCheckResult {
-    let version = app.package_info().version.to_string();
-    let result = check(app, &version);
-
-    match &result.error {
-        Some(message) => {
-            log::error!("[Updater] Error: {message}");
-            let _ = app.emit(
-                "updater:error",
-                UpdaterErrorPayload {
-                    message: message.clone(),
-                },
-            );
-        }
-        None => {
-            if result.has_update {
-                if let Some(latest) = &result.latest_version {
-                    let _ = app.emit(
-                        "updater:update-available",
-                        UpdateAvailablePayload {
-                            version: latest.trim_start_matches('v').to_string(),
-                            release_notes: None,
-                        },
-                    );
-                }
-            } else {
-                let _ = app.emit("updater:update-not-available", ());
-            }
-        }
-    }
-
-    result
+fn emit_error(app: &AppHandle, message: &str) {
+    let _ = app.emit(
+        "updater:error",
+        UpdaterErrorPayload {
+            message: message.to_string(),
+        },
+    );
 }
 
-/// Start the periodic update-check thread (production builds only, matching
-/// the Electron behaviour of skipping the auto-updater in dev).
-pub fn start_periodic(app: tauri::AppHandle) {
+/// One signed update check for the Settings page. Network / manifest / signature
+/// errors are returned through the `error` field (Electron parity), never panics.
+pub async fn check(app: &AppHandle) -> UpdateCheckResult {
+    let channel = current_channel(app);
+    let current = app.package_info().version.to_string();
+    let updater = match updater_for(app, channel) {
+        Ok(u) => u,
+        Err(e) => return error_result(&current, &e.to_string()),
+    };
+    match updater.check().await {
+        Ok(Some(update)) => UpdateCheckResult {
+            has_update: true,
+            current_version: version_tag(&current),
+            latest_version: Some(version_tag(&update.version)),
+            release_url: Some(RELEASES_PAGE.to_string()),
+            error: None,
+        },
+        Ok(None) => UpdateCheckResult {
+            has_update: false,
+            current_version: version_tag(&current),
+            latest_version: None,
+            release_url: Some(RELEASES_PAGE.to_string()),
+            error: None,
+        },
+        Err(e) => error_result(&current, &e.to_string()),
+    }
+}
+
+/// Check and emit the renderer events the frontend listens for
+/// (`updater:update-available` / `updater:update-not-available` / `updater:error`).
+pub async fn check_and_emit(app: &AppHandle) -> UpdateCheckResult {
+    let channel = current_channel(app);
+    let current = app.package_info().version.to_string();
+    let updater = match updater_for(app, channel) {
+        Ok(u) => u,
+        Err(e) => {
+            let result = error_result(&current, &e.to_string());
+            if let Some(msg) = &result.error {
+                emit_error(app, msg);
+            }
+            return result;
+        }
+    };
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let _ = app.emit(
+                "updater:update-available",
+                UpdateAvailablePayload {
+                    version: update.version.clone(),
+                    release_notes: update.body.clone(),
+                },
+            );
+            UpdateCheckResult {
+                has_update: true,
+                current_version: version_tag(&current),
+                latest_version: Some(version_tag(&update.version)),
+                release_url: Some(RELEASES_PAGE.to_string()),
+                error: None,
+            }
+        }
+        Ok(None) => {
+            let _ = app.emit("updater:update-not-available", ());
+            UpdateCheckResult {
+                has_update: false,
+                current_version: version_tag(&current),
+                latest_version: None,
+                release_url: Some(RELEASES_PAGE.to_string()),
+                error: None,
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            emit_error(app, &msg);
+            error_result(&current, &msg)
+        }
+    }
+}
+
+/// Download the update, VERIFY its minisign signature against the embedded public
+/// key, then install it. On failure the frontend receives `updater:error`.
+pub async fn install(app: &AppHandle) -> Result<()> {
+    let channel = current_channel(app);
+    let updater = updater_for(app, channel)?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| AppError::Http(e.to_string()))?
+        .ok_or_else(|| AppError::Validation("No update available on this channel".into()))?;
+
+    let progress_app = app.clone();
+    let mut downloaded: u64 = 0;
+    // `download` finishes with `verify()` — a bad signature is a hard error here
+    // and nothing is installed.
+    let bytes = update
+        .download(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                if let Some(total) = total {
+                    let percent = if total > 0 {
+                        ((downloaded as f64 / total as f64) * 100.0).round() as u32
+                    } else {
+                        100
+                    };
+                    let _ = progress_app.emit(
+                        "updater:download-progress",
+                        serde_json::json!({ "percent": percent }),
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| {
+            let msg = format!("download/verify failed: {e}");
+            emit_error(app, &msg);
+            AppError::Http(msg)
+        })?;
+
+    // Reaching this line means the artifact's signature matched the embedded
+    // public key, so the payload is authentic.
+    let _ = app.emit(
+        "updater:update-downloaded",
+        serde_json::json!({ "version": update.version.clone() }),
+    );
+
+    update.install(bytes).map_err(|e| {
+        let msg = format!("install failed: {e}");
+        emit_error(app, &msg);
+        AppError::Http(msg)
+    })?;
+
+    #[cfg(not(windows))]
+    log::info!(
+        "[Updater] Installed v{}; relaunch MailShelf to finish.",
+        update.version
+    );
+    Ok(())
+}
+
+/// Start the periodic update-check thread (production builds only, matching the
+/// Electron behaviour of skipping the auto-updater in dev).
+pub fn start_periodic(app: AppHandle) {
     if cfg!(debug_assertions) {
         return;
     }
@@ -186,7 +248,8 @@ pub fn start_periodic(app: tauri::AppHandle) {
                     .updates
                     .check_on_startup
                 {
-                    check_and_emit(&app);
+                    let handle = app.clone();
+                    let _ = tauri::async_runtime::block_on(check_and_emit(&handle));
                 }
             }
 
@@ -228,7 +291,8 @@ pub fn start_periodic(app: tauri::AppHandle) {
 
                 if let Some(at) = deadline {
                     if Instant::now() >= at {
-                        check_and_emit(&app);
+                        let handle = app.clone();
+                        let _ = tauri::async_runtime::block_on(check_and_emit(&handle));
                         deadline = Some(Instant::now() + Duration::from_secs(hours as u64 * 3600));
                     }
                 }
@@ -242,48 +306,32 @@ pub fn request_shutdown() {
     SHUTDOWN.store(true, AtomicOrdering::Relaxed);
 }
 
-/// "Install" — open the latest release page in the default browser.
-/// Silent binary replacement is intentionally not implemented (see module docs).
-pub fn install() -> Result<()> {
-    let url = format!("https://github.com/{OWNER_REPO}/releases/latest");
-    open::that(&url).map_err(|e| AppError::Http(e.to_string()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
-    use super::compare_versions;
+    use super::endpoint_for;
+    use crate::models::Channel;
 
     #[test]
-    fn detects_newer_and_older() {
-        assert_eq!(compare_versions("1.0.1", "1.0.0"), Ordering::Greater);
-        assert_eq!(compare_versions("1.0.0", "1.0.1"), Ordering::Less);
-        assert_eq!(compare_versions("2.0.0", "1.9.9"), Ordering::Greater);
+    fn stable_endpoint_tracks_the_latest_non_prerelease() {
+        assert_eq!(
+            endpoint_for(Channel::Stable).as_str(),
+            "https://github.com/1wairesd/MailShelf/releases/latest/download/latest.json"
+        );
     }
 
     #[test]
-    fn equal_versions_compare_equal() {
-        assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
+    fn beta_endpoint_uses_the_rolling_beta_tag() {
+        assert_eq!(
+            endpoint_for(Channel::Beta).as_str(),
+            "https://github.com/1wairesd/MailShelf/releases/download/beta/beta.json"
+        );
     }
 
     #[test]
-    fn missing_segments_treated_as_zero() {
-        assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Equal);
-        assert_eq!(compare_versions("1", "1.0.1"), Ordering::Less);
-    }
-
-    #[test]
-    fn leading_v_and_whitespace_are_ignored_by_callers() {
-        // compare_versions itself trims each numeric segment.
-        assert_eq!(compare_versions("1.0.0", "1.0.0"), Ordering::Equal);
-        assert_eq!(compare_versions(" 1.0.0 ", "1.0.0"), Ordering::Equal);
-    }
-
-    #[test]
-    fn non_numeric_segments_are_skipped() {
-        // "0-beta" fails to parse and is dropped, so [1,0,0-beta] ~ [1,0].
-        assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), Ordering::Equal);
+    fn endpoints_use_https() {
+        // The updater refuses non-https transport unless explicitly opted in, and
+        // we never opt in. Both channels must be https.
+        assert_eq!(endpoint_for(Channel::Stable).scheme(), "https");
+        assert_eq!(endpoint_for(Channel::Beta).scheme(), "https");
     }
 }

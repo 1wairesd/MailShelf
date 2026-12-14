@@ -325,10 +325,22 @@ mod tests {
         migrate_from(&target, Some(legacy.as_path())).unwrap();
 
         // The remaining files were migrated and the marker was written last.
-        assert!(target.join(DB_FILE).exists(), "database must be copied on resume");
-        assert!(target.join("master.key").exists(), "key must be copied on resume");
-        assert!(target.join("salt.bin").exists(), "salt must be copied on resume");
-        assert!(target.join(MARKER_FILE).exists(), "marker must be written last");
+        assert!(
+            target.join(DB_FILE).exists(),
+            "database must be copied on resume"
+        );
+        assert!(
+            target.join("master.key").exists(),
+            "key must be copied on resume"
+        );
+        assert!(
+            target.join("salt.bin").exists(),
+            "salt must be copied on resume"
+        );
+        assert!(
+            target.join(MARKER_FILE).exists(),
+            "marker must be written last"
+        );
         // The file already present at the target was left untouched.
         assert_eq!(fs::read(target.join("settings.json")).unwrap(), b"partial");
 
