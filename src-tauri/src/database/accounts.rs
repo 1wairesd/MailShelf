@@ -2,17 +2,18 @@
 
 use rusqlite::{params, Connection};
 
-use crate::crypto::CryptoProvider;
+use crate::crypto::{CryptoProvider, DecryptOutcome};
 use crate::error::{AppError, Result};
 use crate::models::{
-    Account, AccountFilters, AccountStats, AccountStatus, CreateAccountInput, SortField, SortOrder,
-    TagsAndCounts, UpdateAccountInput,
+    Account, AccountFilters, AccountStats, AccountStatus, CreateAccountInput, ExportAccount,
+    RevealPasswordResult, SortField, SortOrder, TagsAndCounts, UpdateAccountInput,
 };
 
 use super::{chunked, utc_now_iso, MAX_PARAMS_PER_CHUNK};
 
 // ─── Row mapping ──────────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 struct AccountRow {
     id: String,
     email: String,
@@ -47,7 +48,11 @@ impl AccountRow {
         })
     }
 
-    fn into_account(self, crypto: &dyn CryptoProvider) -> Result<Account> {
+    /// Map a row to the UI-facing [`Account`]. The stored password is NEVER
+    /// decrypted here — only `has_password` is exposed. Decryption happens on
+    /// demand in [`AccountRepository::reveal_password`], so list/detail
+    /// payloads never carry plaintext secrets.
+    fn into_account(self) -> Result<Account> {
         let tags: Vec<String> = serde_json::from_str(&self.tags).unwrap_or_default();
         let status = AccountStatus::parse(&self.status).ok_or_else(|| {
             AppError::validation(format!("Unknown status in DB: {}", self.status))
@@ -55,10 +60,35 @@ impl AccountRow {
         Ok(Account {
             id: self.id,
             email: self.email,
-            // Decryption failure yields None -> empty string, mirroring the
-            // Electron behaviour (never surfaces raw crypto errors as blanks
-            // caused by crashes).
-            password: crypto.decrypt(Some(&self.password))?.unwrap_or_default(),
+            has_password: !self.password.is_empty(),
+            provider: self.provider,
+            notes: self.notes,
+            tags,
+            status,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_used_at: self.last_used_at,
+            archived_at: self.archived_at,
+        })
+    }
+
+    /// Map a row to the export-only [`ExportAccount`], decrypting the stored
+    /// password. Used exclusively by the explicit export action. A record that
+    /// cannot be decrypt contributes an empty password to the backup rather
+    /// than aborting the whole export (parity with the Electron version).
+    fn into_export(self, crypto: &dyn CryptoProvider) -> Result<ExportAccount> {
+        let tags: Vec<String> = serde_json::from_str(&self.tags).unwrap_or_default();
+        let status = AccountStatus::parse(&self.status).ok_or_else(|| {
+            AppError::validation(format!("Unknown status in DB: {}", self.status))
+        })?;
+        let password = match crypto.decrypt(Some(&self.password))? {
+            DecryptOutcome::Value(v) => v,
+            DecryptOutcome::Absent | DecryptOutcome::Unreadable => String::new(),
+        };
+        Ok(ExportAccount {
+            id: self.id,
+            email: self.email,
+            password,
             provider: self.provider,
             notes: self.notes,
             tags,
@@ -76,11 +106,7 @@ impl AccountRow {
 pub struct AccountRepository;
 
 impl AccountRepository {
-    pub fn get_all(
-        conn: &Connection,
-        crypto: &dyn CryptoProvider,
-        filters: &AccountFilters,
-    ) -> Result<Vec<Account>> {
+    pub fn get_all(conn: &Connection, filters: &AccountFilters) -> Result<Vec<Account>> {
         let sort_by = filters.sort_by.unwrap_or(SortField::CreatedAt);
         let sort_order = filters.sort_order.unwrap_or(SortOrder::Desc);
 
@@ -105,9 +131,7 @@ impl AccountRepository {
             }
         }
 
-        rows.into_iter()
-            .map(|row| row.into_account(crypto))
-            .collect()
+        rows.into_iter().map(|row| row.into_account()).collect()
     }
 
     fn plain_query(
@@ -219,11 +243,7 @@ impl AccountRepository {
         Ok(rows)
     }
 
-    pub fn get_by_id(
-        conn: &Connection,
-        crypto: &dyn CryptoProvider,
-        id: &str,
-    ) -> Result<Option<Account>> {
+    pub fn get_by_id(conn: &Connection, id: &str) -> Result<Option<Account>> {
         let row = conn
             .query_row(
                 "SELECT * FROM accounts WHERE id = ?1",
@@ -232,7 +252,7 @@ impl AccountRepository {
             )
             .ok();
         match row {
-            Some(row) => Ok(Some(row.into_account(crypto)?)),
+            Some(row) => Ok(Some(row.into_account()?)),
             None => Ok(None),
         }
     }
@@ -265,7 +285,70 @@ impl AccountRepository {
             ],
         )?;
 
-        Ok(Self::get_by_id(conn, crypto, &id)?.expect("just-created account"))
+        Ok(Self::get_by_id(conn, &id)?.expect("just-created account"))
+    }
+
+    /// Decrypt and return a single account's password on explicit user request.
+    ///
+    /// This is the ONLY path that hands a plaintext password to the frontend,
+    /// and it is never called for list/detail payloads. The returned state
+    /// distinguishes a recovered value from "absent" and "unreadable" so the UI
+    /// can tell the user apart without ever overwriting the stored ciphertext.
+    pub fn reveal_password(
+        conn: &Connection,
+        crypto: &dyn CryptoProvider,
+        id: &str,
+    ) -> Result<RevealPasswordResult> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT password FROM accounts WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        // A missing account behaves like "no password to reveal".
+        let Some(stored) = stored else {
+            return Ok(RevealPasswordResult {
+                state: "absent",
+                password: None,
+            });
+        };
+        match crypto.decrypt(Some(&stored))? {
+            DecryptOutcome::Value(v) => Ok(RevealPasswordResult {
+                state: "value",
+                password: Some(v),
+            }),
+            DecryptOutcome::Absent => Ok(RevealPasswordResult {
+                state: "absent",
+                password: None,
+            }),
+            DecryptOutcome::Unreadable => Ok(RevealPasswordResult {
+                state: "unreadable",
+                password: None,
+            }),
+        }
+    }
+
+    /// Duplicate an account, preserving the stored ciphertext verbatim.
+    ///
+    /// Implemented as INSERT ... SELECT so the password is copied byte-for-byte
+    /// — it is never decrypted or re-encrypted, which avoids any chance of
+    /// overwriting good ciphertext with an empty value.
+    pub fn duplicate(conn: &Connection, id: &str) -> Result<Option<Account>> {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let now = utc_now_iso();
+        let changes = conn.execute(
+            "INSERT INTO accounts \
+             (id, email, password, provider, notes, tags, status, created_at, updated_at, last_used_at, archived_at) \
+             SELECT ?1, 'copy-' || email, password, provider, notes, tags, status, ?2, ?2, last_used_at, archived_at \
+             FROM accounts WHERE id = ?3",
+            params![new_id, now, id],
+        )?;
+        if changes == 0 {
+            return Ok(None);
+        }
+        Self::get_by_id(conn, &new_id)
     }
 
     pub fn update(
@@ -274,10 +357,21 @@ impl AccountRepository {
         id: &str,
         input: &UpdateAccountInput,
     ) -> Result<Option<Account>> {
-        let existing = match Self::get_by_id(conn, crypto, id)? {
-            Some(account) => account,
-            None => return Ok(None),
+        // Read the RAW row so the stored ciphertext can be preserved verbatim
+        // when the caller doesn't supply a password. Decrypting and re-encrypting
+        // on every update (the old behaviour) would overwrite the real ciphertext
+        // with '' whenever a decrypt failed, destroying the password.
+        let existing_row = match conn.query_row(
+            "SELECT * FROM accounts WHERE id = ?1",
+            params![id],
+            AccountRow::from_row,
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
+        let raw_password = existing_row.password.clone();
+        let existing = existing_row.into_account()?;
 
         let now = utc_now_iso();
         let new_status = input.status.unwrap_or(existing.status);
@@ -304,11 +398,13 @@ impl AccountRepository {
             .as_ref()
             .map(|e| e.trim().to_lowercase())
             .unwrap_or(existing.email);
-        // Mirrors the Electron version: the stored password is always
-        // re-encrypted (existing value when the caller didn't supply one).
-        let password = crypto
-            .encrypt(input.password.as_deref().unwrap_or(&existing.password))?
-            .unwrap_or_default();
+        // Password tri-state: absent → keep the stored ciphertext untouched;
+        // Some("") → clear; Some(value) → encrypt the new plaintext.
+        let password = match &input.password {
+            None => raw_password,
+            Some(p) if p.is_empty() => String::new(),
+            Some(p) => crypto.encrypt(p)?.unwrap_or_default(),
+        };
         let provider = input.provider.clone().unwrap_or(existing.provider);
         let notes = input.notes.clone().unwrap_or(existing.notes);
         let tags_json = match &input.tags {
@@ -337,7 +433,7 @@ impl AccountRepository {
             ],
         )?;
 
-        Self::get_by_id(conn, crypto, id)
+        Self::get_by_id(conn, id)
     }
 
     pub fn delete(conn: &Connection, id: &str) -> Result<bool> {
@@ -487,13 +583,16 @@ impl AccountRepository {
         })
     }
 
-    pub fn export_all(conn: &Connection, crypto: &dyn CryptoProvider) -> Result<Vec<Account>> {
+    pub fn export_all(
+        conn: &Connection,
+        crypto: &dyn CryptoProvider,
+    ) -> Result<Vec<ExportAccount>> {
         let mut stmt = conn.prepare("SELECT * FROM accounts ORDER BY created_at DESC")?;
         let rows = stmt
             .query_map([], AccountRow::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|row| row.into_account(crypto))
+            .map(|row| row.into_export(crypto))
             .collect()
     }
 
@@ -694,7 +793,7 @@ mod tests {
     // ─── CRUD ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn create_persists_and_decrypts_password() {
+    fn create_persists_and_password_is_revealed_on_demand() {
         let conn = test_db();
         let account = AccountRepository::create(
             &conn,
@@ -703,12 +802,19 @@ mod tests {
         )
         .unwrap();
         assert!(!account.id.is_empty());
+        assert!(account.has_password);
 
-        let loaded = AccountRepository::get_by_id(&conn, &crypto(), &account.id)
+        // The list/detail model exposes only has_password — never the secret.
+        let loaded = AccountRepository::get_by_id(&conn, &account.id)
             .unwrap()
             .unwrap();
-        assert_eq!(loaded.password, "hunter2");
+        assert!(loaded.has_password);
         assert_eq!(loaded.email, "a@example.com");
+
+        // The plaintext is recoverable only through the explicit reveal path.
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &account.id).unwrap();
+        assert_eq!(revealed.state, "value");
+        assert_eq!(revealed.password.as_deref(), Some("hunter2"));
     }
 
     #[test]
@@ -738,10 +844,13 @@ mod tests {
             .query_row("SELECT password FROM accounts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, "");
-        let loaded = AccountRepository::get_by_id(&conn, &crypto(), &account.id)
+        let loaded = AccountRepository::get_by_id(&conn, &account.id)
             .unwrap()
             .unwrap();
-        assert_eq!(loaded.password, "");
+        assert!(!loaded.has_password);
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &account.id).unwrap();
+        assert_eq!(revealed.state, "absent");
+        assert_eq!(revealed.password, None);
     }
 
     #[test]
@@ -778,8 +887,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(updated.email, "new@example.com");
-        assert_eq!(updated.password, "newpw");
+        assert!(updated.has_password);
         assert_eq!(updated.tags, vec!["y".to_string()]);
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &account.id).unwrap();
+        assert_eq!(revealed.password.as_deref(), Some("newpw"));
     }
 
     #[test]
@@ -788,6 +899,102 @@ mod tests {
         let result =
             AccountRepository::update(&conn, &crypto(), "nope", &Default::default()).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn update_without_password_preserves_stored_ciphertext() {
+        let conn = test_db();
+        let account = AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("secret"), &[]),
+        )
+        .unwrap();
+        let before: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+
+        // Update only the email — the password must not be re-encrypted or cleared.
+        AccountRepository::update(
+            &conn,
+            &crypto(),
+            &account.id,
+            &crate::models::UpdateAccountInput {
+                email: Some("b@example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let after: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        // Raw ciphertext is byte-identical — no data-loss window.
+        assert_eq!(before, after);
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &account.id).unwrap();
+        assert_eq!(revealed.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn update_with_empty_password_clears_it() {
+        let conn = test_db();
+        let account = AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("secret"), &[]),
+        )
+        .unwrap();
+
+        AccountRepository::update(
+            &conn,
+            &crypto(),
+            &account.id,
+            &crate::models::UpdateAccountInput {
+                password: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "");
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &account.id).unwrap();
+        assert_eq!(revealed.state, "absent");
+    }
+
+    #[test]
+    fn duplicate_copies_account_preserving_ciphertext() {
+        let conn = test_db();
+        let account = AccountRepository::create(
+            &conn,
+            &crypto(),
+            &input("a@example.com", Some("secret"), &["vip"]),
+        )
+        .unwrap();
+        let original_cipher: String = conn
+            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+            .unwrap();
+
+        let copy = AccountRepository::duplicate(&conn, &account.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.email, "copy-a@example.com");
+        assert!(copy.has_password);
+
+        let copy_cipher: String = conn
+            .query_row(
+                "SELECT password FROM accounts WHERE id = ?1",
+                [&copy.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Ciphertext copied verbatim (same IV/tag/ct), proving no re-encryption.
+        assert_eq!(original_cipher, copy_cipher);
+
+        let revealed = AccountRepository::reveal_password(&conn, &crypto(), &copy.id).unwrap();
+        assert_eq!(revealed.password.as_deref(), Some("secret"));
     }
 
     #[test]
@@ -892,7 +1099,7 @@ mod tests {
             search: Some("findme".to_string()),
             ..Default::default()
         };
-        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        let results = AccountRepository::get_all(&conn, &filters).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].email, "findme@example.com");
     }
@@ -909,7 +1116,7 @@ mod tests {
             status: Some("dead".to_string()),
             ..Default::default()
         };
-        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        let results = AccountRepository::get_all(&conn, &filters).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].email, "b@example.com");
     }
@@ -925,7 +1132,7 @@ mod tests {
             sort_order: Some(SortOrder::Asc),
             ..Default::default()
         };
-        let results = AccountRepository::get_all(&conn, &crypto(), &filters).unwrap();
+        let results = AccountRepository::get_all(&conn, &filters).unwrap();
         let emails: Vec<&str> = results.iter().map(|a| a.email.as_str()).collect();
         assert_eq!(emails, vec!["a@example.com", "z@example.com"]);
     }

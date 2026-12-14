@@ -8,6 +8,7 @@ export type {
   UpdateAccountInput,
   AccountFilters,
   AccountStats,
+  RevealPasswordResult,
   Group,
   CreateGroupInput,
   UpdateGroupInput,

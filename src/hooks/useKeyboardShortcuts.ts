@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { useAccountStore } from '@/store/accountStore'
 import { copyToClipboard } from '@/lib/utils'
+import { api } from '@/lib/api'
 
 export function useKeyboardShortcuts(onShowShortcuts: () => void) {
   const store = useAccountStore()
@@ -116,12 +117,21 @@ export function useKeyboardShortcuts(onShowShortcuts: () => void) {
         return
       }
 
-      // Cmd/Ctrl+Shift+C — copy password
+      // Cmd/Ctrl+Shift+C — copy password (revealed on demand, never stored)
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.code === 'KeyC' && !isInput && store.activeAccountId) {
         const account = store.accounts.find(a => a.id === store.activeAccountId)
-        if (account?.password) {
+        if (account?.has_password) {
           e.preventDefault()
-          copyToClipboard(account.password)
+          void api.accounts
+            .revealPassword(account.id)
+            .then(result => {
+              if (result.state === 'value' && result.password) {
+                void copyToClipboard(result.password)
+              }
+            })
+            .catch(() => {
+              // Reveal failed (e.g. crypto not ready) — nothing to copy.
+            })
         }
         return
       }

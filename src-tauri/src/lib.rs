@@ -32,6 +32,8 @@ pub fn run() {
             // Accounts
             commands::accounts::accounts_get_all,
             commands::accounts::accounts_get_by_id,
+            commands::accounts::accounts_reveal_password,
+            commands::accounts::accounts_duplicate,
             commands::accounts::accounts_create,
             commands::accounts::accounts_update,
             commands::accounts::accounts_delete,

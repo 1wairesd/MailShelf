@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
 import { useAccountStore } from '@/store/accountStore'
-import { AccountStatus, PROVIDER_OPTIONS, STATUS_CONFIG } from '@/types'
+import { api } from '@/lib/api'
+import { AccountStatus, PROVIDER_OPTIONS, STATUS_CONFIG, UpdateAccountInput } from '@/types'
 import { Dialog, DialogHeader, DialogBody, DialogFooter } from './ui/dialog'
 import { Input } from './ui/input'
 import { Textarea } from './ui/textarea'
@@ -41,27 +42,53 @@ export function AccountForm() {
   const [showPassword, setShowPassword] = useState(false)
   const [errors, setErrors] = useState<Partial<Record<keyof FormState, string>>>({})
   const [isSubmitting, setIsSubmitting] = useState(false)
+  // True when the password field reflects the stored secret (loaded on open, or
+  // confirmed absent). False while an existing password could not be decrypted,
+  // so submit omits it instead of overwriting the ciphertext with ''.
+  const [passwordLoaded, setPasswordLoaded] = useState(false)
   const emailRef = useRef<HTMLInputElement>(null)
 
   const isEditing = !!editingAccount
 
   useEffect(() => {
-    if (isFormOpen) {
-      if (editingAccount) {
-        setForm({
-          email: editingAccount.email,
-          password: editingAccount.password,
-          provider: editingAccount.provider,
-          notes: editingAccount.notes,
-          tags: [...editingAccount.tags],
-          status: editingAccount.status,
+    if (!isFormOpen) return
+    let cancelled = false
+    if (editingAccount) {
+      // Start from the non-secret fields; the password is filled in separately so
+      // the plaintext never lives in the store or the form until requested.
+      setForm({
+        email: editingAccount.email,
+        password: '',
+        provider: editingAccount.provider,
+        notes: editingAccount.notes,
+        tags: [...editingAccount.tags],
+        status: editingAccount.status,
+      })
+      if (editingAccount.has_password) {
+        setPasswordLoaded(false)
+        void api.accounts.revealPassword(editingAccount.id).then(result => {
+          if (cancelled) return
+          const pw = result.state === 'value' ? result.password : null
+          if (pw != null) {
+            setForm(f => ({ ...f, password: pw }))
+            setPasswordLoaded(true)
+          }
+          // unreadable/absent → leave passwordLoaded false so an empty field
+          // never overwrites the stored ciphertext on submit.
         })
       } else {
-        setForm(defaultForm)
+        // No password stored; the empty field accurately reflects that.
+        setPasswordLoaded(true)
       }
-      setErrors({})
-      setShowPassword(false)
-      setTimeout(() => emailRef.current?.focus(), 50)
+    } else {
+      setForm(defaultForm)
+      setPasswordLoaded(true)
+    }
+    setErrors({})
+    setShowPassword(false)
+    setTimeout(() => emailRef.current?.focus(), 50)
+    return () => {
+      cancelled = true
     }
   }, [isFormOpen, editingAccount])
 
@@ -83,14 +110,21 @@ export function AccountForm() {
     setIsSubmitting(true)
     try {
       if (isEditing && editingAccount) {
-        const result = await updateAccount(editingAccount.id, {
+        // Send the password only when the field reflects the stored secret
+        // (loaded, or confirmed absent) or the user typed a replacement.
+        // Otherwise omit it so the backend preserves the existing ciphertext —
+        // critical when the stored password could not be decrypted.
+        const input: UpdateAccountInput = {
           email: form.email.trim(),
-          password: form.password,
           provider: form.provider,
           notes: form.notes,
           tags: form.tags,
           status: form.status,
-        })
+        }
+        if (passwordLoaded || form.password !== '') {
+          input.password = form.password
+        }
+        const result = await updateAccount(editingAccount.id, input)
         if (result) {
           toast('Account updated', 'success')
           closeForm()

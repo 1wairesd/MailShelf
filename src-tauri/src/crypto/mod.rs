@@ -44,12 +44,30 @@ const AUTH_TAG_LENGTH: usize = 16;
 const KEY_LENGTH: usize = 32;
 const PBKDF2_ITERATIONS: u32 = 200_000;
 
+/// Result of decrypting a stored password.
+///
+/// Distinguishes "no password" ([`DecryptOutcome::Absent`]) from "a password
+/// exists but could not be decrypted" ([`DecryptOutcome::Unreadable`]). The
+/// distinction matters: treating a crypto failure as an empty value would let
+/// a later save overwrite the stored ciphertext with `''` and destroy data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecryptOutcome {
+    /// No password is stored (NULL or empty).
+    Absent,
+    /// A password was recovered (decrypted, or legacy plaintext passed through).
+    Value(String),
+    /// A password is stored but could not be decrypted — corrupt record,
+    /// tampered ciphertext, or a key that doesn't match. Distinct from `Absent`.
+    Unreadable,
+}
+
 /// What the frontend needs from any crypto implementation.
 pub trait CryptoProvider {
     /// Encrypt a plaintext. Empty strings return `None` (stored as `''`).
     fn encrypt(&self, plaintext: &str) -> Result<Option<String>>;
-    /// Decrypt. `None` on any failure — never surfaces crypto internals.
-    fn decrypt(&self, ciphertext: Option<&str>) -> Result<Option<String>>;
+    /// Decrypt a stored value into a typed outcome. Never surfaces crypto
+    /// internals; a failure yields [`DecryptOutcome::Unreadable`], not an error.
+    fn decrypt(&self, ciphertext: Option<&str>) -> Result<DecryptOutcome>;
 }
 
 /// Outcome of [`init`], so callers can react to data-affecting events.
@@ -114,12 +132,50 @@ impl CryptoStore {
                 }
             }
             None => {
-                log::warn!(
-                    "OS keychain is unavailable; passwords are protected with PBKDF2 \
-                     derived from machine identifiers. This is weaker than keychain protection."
-                );
-                let key = derive_key_from_machine(user_data_dir);
-                (Self { key: Some(key) }, CryptoInitResult::Fallback)
+                // No OS keychain (Linux, or macOS without a login keychain).
+                let key_path = user_data_dir.join(KEY_FILE);
+                let salt_path = user_data_dir.join(SALT_FILE);
+
+                // (a) A random key file written by a previous keychain-less run.
+                if key_path.exists() {
+                    match read_random_key_file(&key_path) {
+                        Ok(key) => return (Self { key: Some(key) }, CryptoInitResult::Loaded),
+                        Err(err) => {
+                            log::warn!("master.key exists but could not be read: {err}");
+                            return (Self { key: None }, CryptoInitResult::Unreadable);
+                        }
+                    }
+                }
+
+                // (b) Legacy Electron data protected by the PBKDF2 fallback.
+                //     Derive the existing key ONLY so previously-stored passwords
+                //     stay readable — a controlled migration shim, never used to
+                //     protect new data.
+                if salt_path.exists() {
+                    log::warn!(
+                        "Legacy keychain-less data detected (salt.bin); deriving the existing \
+                         key to decrypt stored passwords. This is weaker protection — consider \
+                         re-entering passwords on a system with a keychain."
+                    );
+                    match derive_legacy_machine_key(user_data_dir) {
+                        Ok(key) => return (Self { key: Some(key) }, CryptoInitResult::Fallback),
+                        Err(err) => {
+                            log::error!("Legacy key derivation failed: {err}");
+                            return (Self { key: None }, CryptoInitResult::Unreadable);
+                        }
+                    }
+                }
+
+                // (c) Fresh install, no keychain: generate a RANDOM master key
+                //     protected by file permissions (0o600 on unix). It is NOT
+                //     derived from public machine identifiers.
+                match create_random_key_file(&key_path) {
+                    Ok(key) => (Self { key: Some(key) }, CryptoInitResult::Created),
+                    Err(err) => {
+                        log::error!("Cannot create master key: {err}");
+                        (Self { key: None }, CryptoInitResult::Unreadable)
+                    }
+                }
             }
         }
     }
@@ -158,30 +214,30 @@ impl CryptoProvider for CryptoStore {
         )))
     }
 
-    fn decrypt(&self, ciphertext: Option<&str>) -> Result<Option<String>> {
+    fn decrypt(&self, ciphertext: Option<&str>) -> Result<DecryptOutcome> {
         let key = self.key.as_ref().ok_or(AppError::CryptoNotReady)?;
         let ciphertext = match ciphertext {
-            None | Some("") => return Ok(None),
+            None | Some("") => return Ok(DecryptOutcome::Absent),
             Some(s) => s,
         };
 
         let parts: Vec<&str> = ciphertext.split(':').collect();
         if parts.len() != 3 {
             // Legacy plaintext — return as-is for backward compatibility.
-            return Ok(Some(ciphertext.to_string()));
+            return Ok(DecryptOutcome::Value(ciphertext.to_string()));
         }
 
         let iv = match BASE64.decode(parts[0]) {
             Ok(v) if v.len() == IV_LENGTH => v,
-            _ => return Ok(None),
+            _ => return Ok(DecryptOutcome::Unreadable),
         };
         let tag = match BASE64.decode(parts[1]) {
             Ok(v) if v.len() == AUTH_TAG_LENGTH => v,
-            _ => return Ok(None),
+            _ => return Ok(DecryptOutcome::Unreadable),
         };
         let ciphertext_bytes = match BASE64.decode(parts[2]) {
             Ok(v) => v,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(DecryptOutcome::Unreadable),
         };
 
         let cipher = Aes256Gcm::new_from_slice(key.as_slice())
@@ -190,9 +246,11 @@ impl CryptoProvider for CryptoStore {
         sealed.extend_from_slice(&ciphertext_bytes);
 
         match cipher.decrypt(Nonce::from_slice(&iv), sealed.as_slice()) {
-            Ok(plaintext) => Ok(Some(String::from_utf8_lossy(&plaintext).into_owned())),
+            Ok(plaintext) => Ok(DecryptOutcome::Value(
+                String::from_utf8_lossy(&plaintext).into_owned(),
+            )),
             // Don't log decryption errors — avoids oracle information leakage.
-            Err(_) => Ok(None),
+            Err(_) => Ok(DecryptOutcome::Unreadable),
         }
     }
 }
@@ -267,20 +325,45 @@ fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-// ─── PBKDF2 fallback (replicates the Electron fallback exactly) ──────────────
+// ─── Keychain-less key storage (random key file) ────────────────────────────────
+//
+// When no OS keychain is available and there is no legacy data, the master key
+// is a random 32-byte value written to `master.key` and protected by filesystem
+// permissions (0o600 on unix). It is deliberately NOT derived from public
+// machine identifiers — that construction is reproducible by anyone who knows
+// the username and provides no real secrecy.
 
-fn derive_key_from_machine(user_data_dir: &Path) -> Zeroizing<Vec<u8>> {
+/// Read a random master key written by a previous keychain-less run.
+fn read_random_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let raw = fs::read(path)?;
+    if raw.len() != KEY_LENGTH {
+        return Err(AppError::Crypto("Invalid key length".into()));
+    }
+    Ok(Zeroizing::new(raw))
+}
+
+/// Create a random master key protected by file permissions (0o600 on unix).
+fn create_random_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let key = Zeroizing::new(random_bytes(KEY_LENGTH)?);
+    write_private_file(path, key.as_slice())?;
+    Ok(key)
+}
+
+// ─── Legacy PBKDF2 derivation (migration shim ONLY) ─────────────────────────
+//
+// Replicates the old Electron fallback exactly so data created by it stays
+// readable. This is used exclusively to decrypt existing `salt.bin`-protected
+// records during migration — never to protect new data.
+
+fn derive_legacy_machine_key(user_data_dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let salt_path = user_data_dir.join(SALT_FILE);
-    let salt: Vec<u8> = match fs::read(&salt_path) {
-        Ok(s) if s.len() >= KEY_LENGTH => s,
-        _ => {
-            let fresh = random_bytes(KEY_LENGTH).unwrap_or_default();
-            if let Err(err) = write_private_file(&salt_path, &fresh) {
-                log::error!("Cannot write salt file: {err}");
-            }
-            fresh
-        }
-    };
+    let salt =
+        fs::read(&salt_path).map_err(|e| AppError::Crypto(format!("Cannot read salt.bin: {e}")))?;
+    if salt.len() < KEY_LENGTH {
+        return Err(AppError::Crypto(
+            "salt.bin is too short to derive a key".into(),
+        ));
+    }
 
     // Identical construction to the Electron version:
     // pbkdf2("MailShelf:" + machineId, salt.bin, 200_000, 32, sha256)
@@ -299,7 +382,7 @@ fn derive_key_from_machine(user_data_dir: &Path) -> Zeroizing<Vec<u8>> {
 
     let mut out = Zeroizing::new(vec![0u8; KEY_LENGTH]);
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(input.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut out);
-    out
+    Ok(out)
 }
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -325,7 +408,10 @@ mod tests {
     fn recovers_a_simple_plaintext() {
         let s = store();
         let ct = s.encrypt("hunter2").unwrap().unwrap();
-        assert_eq!(s.decrypt(Some(&ct)).unwrap().as_deref(), Some("hunter2"));
+        assert_eq!(
+            s.decrypt(Some(&ct)).unwrap(),
+            DecryptOutcome::Value("hunter2".to_string())
+        );
     }
 
     #[test]
@@ -333,7 +419,10 @@ mod tests {
         let s = store();
         let secret = "пароль🔐 with \"quotes\", commas, and\nnewlines";
         let ct = s.encrypt(secret).unwrap().unwrap();
-        assert_eq!(s.decrypt(Some(&ct)).unwrap().as_deref(), Some(secret));
+        assert_eq!(
+            s.decrypt(Some(&ct)).unwrap(),
+            DecryptOutcome::Value(secret.to_string())
+        );
     }
 
     #[test]
@@ -362,34 +451,35 @@ mod tests {
     }
 
     #[test]
-    fn decrypting_none_or_empty_returns_none() {
+    fn decrypting_none_or_empty_is_absent() {
         let s = store();
-        assert_eq!(s.decrypt(None).unwrap(), None);
-        assert_eq!(s.decrypt(Some("")).unwrap(), None);
+        assert_eq!(s.decrypt(None).unwrap(), DecryptOutcome::Absent);
+        assert_eq!(s.decrypt(Some("")).unwrap(), DecryptOutcome::Absent);
     }
 
     #[test]
     fn legacy_plaintext_passes_through_unchanged() {
         let s = store();
         assert_eq!(
-            s.decrypt(Some("legacy-plaintext-password"))
-                .unwrap()
-                .as_deref(),
-            Some("legacy-plaintext-password")
+            s.decrypt(Some("legacy-plaintext-password")).unwrap(),
+            DecryptOutcome::Value("legacy-plaintext-password".to_string())
         );
     }
 
     #[test]
-    fn tampered_auth_tag_returns_none_not_error() {
+    fn tampered_auth_tag_is_unreadable_not_absent() {
         let s = store();
         let ct = s.encrypt("tamper-me").unwrap().unwrap();
         let mut parts: Vec<String> = ct.split(':').map(str::to_string).collect();
         parts[1] = BASE64.encode([0u8; AUTH_TAG_LENGTH]);
-        assert_eq!(s.decrypt(Some(&parts.join(":"))).unwrap(), None);
+        assert_eq!(
+            s.decrypt(Some(&parts.join(":"))).unwrap(),
+            DecryptOutcome::Unreadable
+        );
     }
 
     #[test]
-    fn wrong_length_iv_or_tag_returns_none() {
+    fn wrong_length_iv_or_tag_is_unreadable() {
         let s = store();
         let short_iv = BASE64.encode([0u8; 4]); // not 12 bytes
         let short_tag = BASE64.encode([0u8; 4]); // not 16 bytes
@@ -397,18 +487,35 @@ mod tests {
         assert_eq!(
             s.decrypt(Some(&format!("{short_iv}:{short_tag}:{data}")))
                 .unwrap(),
-            None
+            DecryptOutcome::Unreadable
         );
     }
 
     #[test]
-    fn wrong_key_cannot_decrypt() {
+    fn wrong_key_is_unreadable_not_absent() {
         let ct = CryptoStore::new_for_test([1u8; 32])
             .encrypt("secret")
             .unwrap()
             .unwrap();
         let other = CryptoStore::new_for_test([2u8; 32]);
-        assert_eq!(other.decrypt(Some(&ct)).unwrap(), None);
+        // A stored password that fails to decrypt must be reported as
+        // Unreadable, never confused with Absent (which would allow a later
+        // save to overwrite the ciphertext with an empty value).
+        assert_eq!(
+            other.decrypt(Some(&ct)).unwrap(),
+            DecryptOutcome::Unreadable
+        );
+    }
+
+    #[test]
+    fn absent_and_unreadable_are_distinct() {
+        let s = store();
+        let ct = s.encrypt("real").unwrap().unwrap();
+        let other = CryptoStore::new_for_test([3u8; 32]);
+        assert_ne!(
+            other.decrypt(Some(&ct)).unwrap(),
+            other.decrypt(None).unwrap()
+        );
     }
 
     #[test]
@@ -416,5 +523,32 @@ mod tests {
         let empty = CryptoStore { key: None };
         assert!(empty.encrypt("x").is_err());
         assert!(empty.decrypt(Some("y")).is_err());
+    }
+
+    #[test]
+    fn random_key_file_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailshelf-crypto-roundtrip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join(KEY_FILE);
+
+        let key = create_random_key_file(&key_path).unwrap();
+        assert_eq!(key.len(), KEY_LENGTH);
+        assert!(key_path.exists());
+
+        // A second store reading the same file recovers the identical key.
+        let reloaded = read_random_key_file(&key_path).unwrap();
+        assert_eq!(*reloaded, *key);
+
+        // A corrupt / wrong-length file is rejected, not silently accepted.
+        fs::write(&key_path, b"too-short").unwrap();
+        assert!(read_random_key_file(&key_path).is_err());
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

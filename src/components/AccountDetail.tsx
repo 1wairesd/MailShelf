@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import {
   Copy, Check, Eye, EyeOff, Pencil, Trash2,
   Clock, Calendar, Mail,
@@ -6,6 +6,7 @@ import {
   Globe, X, Archive
 } from 'lucide-react'
 import { cn, copyToClipboard, formatDate, formatDateFull } from '@/lib/utils'
+import { api } from '@/lib/api'
 import { useAccountStore } from '@/store/accountStore'
 import { StatusBadge } from './StatusBadge'
 import { InlineTagEditor } from './TagInput'
@@ -34,6 +35,7 @@ export function AccountDetail() {
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedPass, setCopiedPass] = useState(false)
   const [showPass, setShowPass] = useState(false)
+  const [revealedPass, setRevealedPass] = useState<string | null>(null)
 
   // Keep a stable reference to the last found account so the panel doesn't
   // flash/disappear during brief moments when accounts[] is being reloaded
@@ -41,6 +43,13 @@ export function AccountDetail() {
   const lastAccountRef = useRef<Account | null>(null)
   if (account) lastAccountRef.current = account
   const displayed = account ?? lastAccountRef.current
+
+  // Clear the revealed password whenever the shown account changes.
+  useEffect(() => {
+    setShowPass(false)
+    setRevealedPass(null)
+  }, [displayed?.id])
+
   if (!displayed) return null
 
   const handleCopyEmail = async () => {
@@ -54,12 +63,34 @@ export function AccountDetail() {
   }
 
   const handleCopyPass = async () => {
-    const ok = await copyToClipboard(displayed.password)
+    if (!displayed.has_password) return
+    const result = await api.accounts.revealPassword(displayed.id)
+    if (result.state !== 'value' || !result.password) {
+      toast(result.state === 'unreadable' ? 'Password could not be decrypted' : 'No password set', 'error')
+      return
+    }
+    const ok = await copyToClipboard(result.password)
     if (ok) {
       setCopiedPass(true)
       toast('Password copied', 'success')
       setTimeout(() => setCopiedPass(false), 2000)
       touchAccount(displayed.id)
+    }
+  }
+
+  const togglePass = async () => {
+    if (showPass) {
+      setShowPass(false)
+      setRevealedPass(null)
+      return
+    }
+    if (!displayed.has_password) return
+    const result = await api.accounts.revealPassword(displayed.id)
+    if (result.state === 'value' && result.password) {
+      setRevealedPass(result.password)
+      setShowPass(true)
+    } else {
+      toast(result.state === 'unreadable' ? 'Password could not be decrypted' : 'No password set', 'error')
     }
   }
 
@@ -155,19 +186,19 @@ export function AccountDetail() {
               'flex-1 text-sm font-mono break-all',
               showPass ? 'text-shelf-text' : 'text-shelf-text-subtle tracking-widest'
             )}>
-              {displayed.password
-                ? showPass ? displayed.password : '•'.repeat(Math.min(displayed.password.length, 16))
+              {displayed.has_password
+                ? showPass && revealedPass ? revealedPass : '•'.repeat(8)
                 : <span className="text-shelf-text-subtle italic text-xs">not set</span>
               }
             </span>
             <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
               <button
-                onClick={() => setShowPass(v => !v)}
+                onClick={() => void togglePass()}
                 className="p-1.5 rounded-md text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-elevated transition-colors"
               >
                 {showPass ? <EyeOff size={13} /> : <Eye size={13} />}
               </button>
-              {displayed.password && (
+              {displayed.has_password && (
                 <button
                   onClick={handleCopyPass}
                   className="p-1.5 rounded-md text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-elevated transition-colors"

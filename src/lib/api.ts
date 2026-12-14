@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Account, AccountFilters, AccountStats, CreateAccountInput, ImportExportResult, UpdateAccountInput } from '../types'
+import { Account, AccountFilters, AccountStats, CreateAccountInput, ImportExportResult, RevealPasswordResult, UpdateAccountInput } from '../types'
 import type { TagRule, CreateTagRuleInput, UpdateTagRuleInput, TagRuleRunResult, Group, CreateGroupInput, UpdateGroupInput } from '../../shared/types'
 
 // ─── AppSettings (mirrored from src-tauri/src/models.rs) ─────────────────────
@@ -39,6 +39,8 @@ declare global {
       accounts: {
         getAll: (filters?: AccountFilters) => Promise<Account[]>
         getById: (id: string) => Promise<Account | null>
+        revealPassword: (id: string) => Promise<RevealPasswordResult>
+        duplicate: (id: string) => Promise<Account | null>
         create: (input: CreateAccountInput) => Promise<Account>
         update: (id: string, input: UpdateAccountInput) => Promise<Account | null>
         delete: (id: string) => Promise<boolean>
@@ -146,6 +148,8 @@ const impl: Window['api'] = {
   accounts: {
     getAll: (filters) => invoke('accounts_get_all', { filters: filters ?? {} }),
     getById: (id) => invoke('accounts_get_by_id', { id }),
+    revealPassword: (id) => invoke('accounts_reveal_password', { id }),
+    duplicate: (id) => invoke('accounts_duplicate', { id }),
     create: (input) => invoke('accounts_create', { input }),
     update: (id, input) => invoke('accounts_update', { id, input }),
     delete: (id) => invoke('accounts_delete', { id }),

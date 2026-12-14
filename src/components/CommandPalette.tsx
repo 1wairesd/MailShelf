@@ -5,6 +5,7 @@ import {
   ArrowUpCircle, Plus, X, Clock,
 } from 'lucide-react'
 import { cn, copyToClipboard } from '@/lib/utils'
+import { api } from '@/lib/api'
 import { useAccountStore } from '@/store/accountStore'
 import { StatusBadge } from './StatusBadge'
 import { useToast } from './ui/toast'
@@ -143,13 +144,33 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
 
   const handleCopy = async (e: React.MouseEvent, account: Account, field: 'email' | 'password') => {
     e.stopPropagation()
-    const val = field === 'email' ? account.email : account.password
-    const ok = await copyToClipboard(val)
-    if (ok) {
-      setCopied(`${account.id}-${field}`)
-      toast(`${field === 'email' ? 'Email' : 'Password'} copied`, 'success')
-      updateAccount(account.id, { last_used_at: new Date().toISOString() })
-      setTimeout(() => setCopied(null), 2000)
+    if (field === 'email') {
+      const ok = await copyToClipboard(account.email)
+      if (ok) {
+        setCopied(`${account.id}-email`)
+        toast('Email copied', 'success')
+        updateAccount(account.id, { last_used_at: new Date().toISOString() })
+        setTimeout(() => setCopied(null), 2000)
+      }
+      return
+    }
+    // The password is never part of the list payload — fetch it on demand for
+    // this single action so plaintext only exists for the moment of copying.
+    try {
+      const result = await api.accounts.revealPassword(account.id)
+      if (result.state !== 'value' || !result.password) {
+        toast(result.state === 'unreadable' ? 'Password could not be decrypted' : 'No password set', 'error')
+        return
+      }
+      const ok = await copyToClipboard(result.password)
+      if (ok) {
+        setCopied(`${account.id}-password`)
+        toast('Password copied', 'success')
+        updateAccount(account.id, { last_used_at: new Date().toISOString() })
+        setTimeout(() => setCopied(null), 2000)
+      }
+    } catch {
+      toast('Failed to read password', 'error')
     }
   }
 
@@ -299,13 +320,15 @@ export function CommandPalette({ open, onClose, onOpenSettings }: CommandPalette
                       >
                         {copied === `${account.id}-email` ? <Check size={12} className="text-green-400" /> : <Copy size={12} />}
                       </button>
-                      <button
-                        onMouseDown={e => handleCopy(e, account, 'password')}
-                        className="p-1.5 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors"
-                        title="Copy password"
-                      >
-                        {copied === `${account.id}-password` ? <Check size={12} className="text-green-400" /> : <Copy size={12} />}
-                      </button>
+                      {account.has_password && (
+                        <button
+                          onMouseDown={e => handleCopy(e, account, 'password')}
+                          className="p-1.5 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors"
+                          title="Copy password"
+                        >
+                          {copied === `${account.id}-password` ? <Check size={12} className="text-green-400" /> : <Copy size={12} />}
+                        </button>
+                      )}
                       <button
                         onMouseDown={e => { e.stopPropagation(); openEditForm(account); onClose() }}
                         className="p-1.5 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors"

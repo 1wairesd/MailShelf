@@ -11,15 +11,15 @@ use super::validators::{
 use crate::database::accounts::{AccountRepository, TagMode};
 use crate::error::Result;
 use crate::models::{
-    Account, AccountFilters, AccountStats, AccountStatus, CreateAccountInput, TagsAndCounts,
-    UpdateAccountInput,
+    Account, AccountFilters, AccountStats, AccountStatus, CreateAccountInput, RevealPasswordResult,
+    TagsAndCounts, UpdateAccountInput,
 };
 
 #[tauri::command]
 pub async fn accounts_get_all(app: AppHandle, filters: AccountFilters) -> Result<Vec<Account>> {
     let filters = normalize_filters(filters);
-    db_async(&app, move |conn, crypto| {
-        AccountRepository::get_all(conn, crypto, &filters)
+    db_async(&app, move |conn, _crypto| {
+        AccountRepository::get_all(conn, &filters)
     })
     .await
 }
@@ -27,8 +27,31 @@ pub async fn accounts_get_all(app: AppHandle, filters: AccountFilters) -> Result
 #[tauri::command]
 pub async fn accounts_get_by_id(app: AppHandle, id: String) -> Result<Option<Account>> {
     valid_id(&id, "id")?;
+    db_async(&app, move |conn, _crypto| {
+        AccountRepository::get_by_id(conn, &id)
+    })
+    .await
+}
+
+/// Reveal a single account's password on explicit user request (copy / eye
+/// toggle). The only command that returns a plaintext password; list/detail
+/// payloads carry `has_password` instead.
+#[tauri::command]
+pub async fn accounts_reveal_password(app: AppHandle, id: String) -> Result<RevealPasswordResult> {
+    valid_id(&id, "id")?;
     db_async(&app, move |conn, crypto| {
-        AccountRepository::get_by_id(conn, crypto, &id)
+        AccountRepository::reveal_password(conn, crypto, &id)
+    })
+    .await
+}
+
+/// Duplicate an account server-side, copying the stored ciphertext verbatim so
+/// the renderer never handles the plaintext password during duplication.
+#[tauri::command]
+pub async fn accounts_duplicate(app: AppHandle, id: String) -> Result<Option<Account>> {
+    valid_id(&id, "id")?;
+    db_async(&app, move |conn, _crypto| {
+        AccountRepository::duplicate(conn, &id)
     })
     .await
 }

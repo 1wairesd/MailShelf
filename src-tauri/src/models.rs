@@ -141,8 +141,32 @@ pub enum Channel {
 
 // ─── Accounts ─────────────────────────────────────────────────────────────────
 
+/// Account as exposed to the frontend over Tauri commands.
+///
+/// Deliberately carries `has_password` instead of the secret: decrypted
+/// passwords are NEVER sent with list/detail payloads (that would keep every
+/// plaintext password resident in renderer memory and the Zustand store). The
+/// single password is fetched on demand via `accounts_reveal_password`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Account {
+    pub id: String,
+    pub email: String,
+    pub has_password: bool,
+    pub provider: String,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub status: AccountStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_at: Option<String>,
+    pub archived_at: Option<String>,
+}
+
+/// Account shape used only for the explicit export action, which legitimately
+/// includes decrypted passwords in the backup file. Never returned to the UI
+/// list/detail commands.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportAccount {
     pub id: String,
     pub email: String,
     pub password: String,
@@ -154,6 +178,18 @@ pub struct Account {
     pub updated_at: String,
     pub last_used_at: Option<String>,
     pub archived_at: Option<String>,
+}
+
+/// Result of an on-demand password reveal.
+///
+/// `state` distinguishes a recovered value (`"value"`) from "no password set"
+/// (`"absent"`) and "stored but not decryptable" (`"unreadable"`), so the UI
+/// never mistakes a crypto failure for a missing password.
+#[derive(Debug, Clone, Serialize)]
+pub struct RevealPasswordResult {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
