@@ -1,7 +1,10 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Account, AccountFilters, AccountStats, CreateAccountInput, ImportExportResult, UpdateAccountInput } from '../types'
 import type { TagRule, CreateTagRuleInput, UpdateTagRuleInput, TagRuleRunResult, Group, CreateGroupInput, UpdateGroupInput } from '../../shared/types'
 
-// ─── AppSettings (mirrored from electron/settings.ts) ────────────────────────
+// ─── AppSettings (mirrored from src-tauri/src/models.rs) ─────────────────────
 export interface AppSettings {
   updates: {
     checkOnStartup: boolean
@@ -14,7 +17,16 @@ export interface AppSettings {
   }
 }
 
-// Type-safe wrapper around the Electron IPC API exposed via preload
+export interface UpdateCheckInfo {
+  hasUpdate: boolean
+  currentVersion: string
+  latestVersion?: string
+  releaseUrl?: string
+  error?: string
+}
+
+// Same public shape as the Electron preload API — components keep working
+// unchanged; only the transport changed (ipcRenderer.invoke → Tauri invoke).
 declare global {
   interface Window {
     api: {
@@ -64,18 +76,14 @@ declare global {
         getAccountGroups: (accountId: string) => Promise<string[]>
       }
       app: {
-        checkForUpdates: () => Promise<{
-          hasUpdate: boolean
-          currentVersion: string
-          latestVersion?: string
-          releaseUrl?: string
-          error?: string
-        }>
+        checkForUpdates: () => Promise<UpdateCheckInfo>
         getVersion: () => Promise<string>
         openExternal: (url: string) => Promise<void>
+        getCryptoStatus: () => Promise<string>
+        onKeyUnreadable: (cb: () => void) => () => void
       }
       updater: {
-        check: () => Promise<unknown>
+        check: () => Promise<UpdateCheckInfo>
         install: () => void
         onUpdateAvailable: (cb: (info: { version: string; releaseNotes?: string }) => void) => () => void
         onUpdateNotAvailable: (cb: () => void) => () => void
@@ -93,55 +101,128 @@ declare global {
   }
 }
 
-// ─── API access ───────────────────────────────────────────────────────────────
-
-function getApi() {
-  if (typeof window === 'undefined' || !window.api) {
-    throw new Error(
-      '[MailShelf] window.api is not available. ' +
-      'Make sure the app is running inside Electron with the preload script loaded.'
-    )
-  }
-  return window.api
-}
+// ─── Event subscription helper ────────────────────────────────────────────────
 
 /**
- * Creates a proxy that lazily delegates to window.api[namespace].
- * This eliminates boilerplate passthrough methods — adding a new method
- * in preload.ts automatically makes it available here without extra wiring.
+ * Tauri's `listen` is async (returns Promise<UnlistenFn>) while the Electron
+ * API handed back a synchronous unsubscribe function. This wrapper preserves
+ * that contract: cleanup before the subscription lands simply cancels it.
  */
-function proxyNamespace<T extends object>(getNs: () => T): T {
-  return new Proxy({} as T, {
-    get(_target, prop: string) {
-      return (...args: unknown[]) => {
-        const ns = getNs()
-        const fn = (ns as Record<string, unknown>)[prop]
-        if (typeof fn !== 'function') {
-          throw new Error(`[api] ${prop} is not a function`)
-        }
-        return fn.apply(ns, args)
-      }
-    },
+function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
+  let unlisten: UnlistenFn | null = null
+  let cancelled = false
+  void listen<T>(event, (e) => cb(e.payload)).then((fn) => {
+    if (cancelled) fn()
+    else unlisten = fn
   })
+  return () => {
+    cancelled = true
+    unlisten?.()
+  }
 }
 
-// Window namespace needs special handling — fire-and-forget methods that should not throw
+// ─── Implementation ───────────────────────────────────────────────────────────
+
 const windowApi = {
-  minimize: () => { try { getApi().window.minimize() } catch (e) { console.warn(e) } },
-  maximize: () => { try { getApi().window.maximize() } catch (e) { console.warn(e) } },
-  close: () => { try { getApi().window.close() } catch (e) { console.warn(e) } },
-  isMaximized: (): Promise<boolean> => {
-    try { return getApi().window.isMaximized() } catch { return Promise.resolve(false) }
+  minimize: () => { void getCurrentWindow().minimize().catch(console.warn) },
+  maximize: () => {
+    void (async () => {
+      const win = getCurrentWindow()
+      try {
+        if (await win.isMaximized()) await win.unmaximize()
+        else await win.maximize()
+      } catch (e) {
+        console.warn(e)
+      }
+    })()
+  },
+  close: () => { void getCurrentWindow().close().catch(console.warn) },
+  isMaximized: (): Promise<boolean> => getCurrentWindow().isMaximized().catch(() => false),
+}
+
+const impl: Window['api'] = {
+  window: windowApi,
+
+  accounts: {
+    getAll: (filters) => invoke('accounts_get_all', { filters: filters ?? {} }),
+    getById: (id) => invoke('accounts_get_by_id', { id }),
+    create: (input) => invoke('accounts_create', { input }),
+    update: (id, input) => invoke('accounts_update', { id, input }),
+    delete: (id) => invoke('accounts_delete', { id }),
+    bulkDelete: (ids) => invoke('accounts_bulk_delete', { ids }),
+    bulkUpdateStatus: (ids, status) => invoke('accounts_bulk_update_status', { ids, status }),
+    bulkUpdateTag: (ids, tag, mode) => invoke('accounts_bulk_update_tag', { ids, tag, mode }),
+    getStats: () => invoke('accounts_get_stats'),
+    getTags: () => invoke('accounts_get_tags'),
+    getTagCounts: () => invoke('accounts_get_tag_counts'),
+    getTagsAndCounts: () => invoke('accounts_get_tags_and_counts'),
+  },
+
+  tagRules: {
+    getAll: () => invoke('tag_rules_get_all'),
+    create: (input) => invoke('tag_rules_create', { input }),
+    update: (id, input) => invoke('tag_rules_update', { id, input }),
+    delete: (id) => invoke('tag_rules_delete', { id }),
+    run: () => invoke('tag_rules_run'),
+    runForced: () => invoke('tag_rules_run_forced'),
+    onApplied: (cb) => subscribe('tagRules:applied', cb),
+  },
+
+  data: {
+    export: () => invoke('data_export'),
+    exportCSV: () => invoke('data_export_csv'),
+    import: () => invoke('data_import'),
+  },
+
+  groups: {
+    getAll: () => invoke('groups_get_all'),
+    getCounts: () => invoke('groups_get_counts'),
+    create: (input) => invoke('groups_create', { input }),
+    update: (id, input) => invoke('groups_update', { id, input }),
+    delete: (id) => invoke('groups_delete', { id }),
+    addAccounts: (groupId, accountIds) => invoke('groups_add_accounts', { groupId, accountIds }),
+    removeAccounts: (groupId, accountIds) => invoke('groups_remove_accounts', { groupId, accountIds }),
+    moveAccounts: (groupId, accountIds) => invoke('groups_move_accounts', { groupId, accountIds }),
+    getAccountGroups: (accountId) => invoke('groups_get_account_groups', { accountId }),
+  },
+
+  app: {
+    checkForUpdates: () => invoke('app_check_for_updates'),
+    getVersion: () => invoke('app_get_version'),
+    openExternal: (url) => invoke('app_open_external', { url }),
+    getCryptoStatus: () => invoke('app_get_crypto_status'),
+    // Emitted by the backend when master.key exists but cannot be decrypted.
+    // The key is never deleted or replaced — the user is warned instead.
+    onKeyUnreadable: (cb) => subscribe('app:key-unreadable', cb),
+  },
+
+  updater: {
+    check: () => invoke('updater_check'),
+    install: () => { void invoke('updater_install').catch(console.warn) },
+    onUpdateAvailable: (cb) => subscribe('updater:update-available', cb),
+    onUpdateNotAvailable: (cb) => subscribe('updater:update-not-available', cb),
+    // Download progress / downloaded events are never emitted by the Tauri
+    // backend (no silent binary replacement — install opens the release page).
+    // Kept for API shape parity so existing components keep compiling.
+    onDownloadProgress: (cb) => subscribe('updater:download-progress', cb),
+    onUpdateDownloaded: (cb) => subscribe('updater:update-downloaded', cb),
+    onError: (cb) => subscribe('updater:error', cb),
+  },
+
+  settings: {
+    get: () => invoke('settings_get'),
+    updateUpdates: (patch) => invoke('settings_update_updates', { patch }),
+    updateAppearance: (patch) => invoke('settings_update_appearance', { patch }),
+    // The Rust updater re-arms its periodic timer automatically when
+    // checkIntervalHours changes — nothing to re-apply here.
+    applyUpdaterSettings: () => {},
   },
 }
 
-export const api = {
-  window:   windowApi,
-  accounts: proxyNamespace(() => getApi().accounts),
-  tagRules: proxyNamespace(() => getApi().tagRules),
-  data:     proxyNamespace(() => getApi().data),
-  groups:   proxyNamespace(() => getApi().groups),
-  app:      proxyNamespace(() => getApi().app),
-  updater:  proxyNamespace(() => getApi().updater),
-  settings: proxyNamespace(() => getApi().settings),
+// Expose on window so existing `window.api.*` call sites (App.tsx,
+// SidebarFooter) keep working exactly as under Electron.
+if (typeof window !== 'undefined') {
+  window.api = impl
 }
+
+export const api: Window['api'] = impl
