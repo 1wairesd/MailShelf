@@ -10,9 +10,11 @@
 //!   decrypt seamlessly.
 //! - macOS: a random wrap key kept in the login keychain wraps the master key
 //!   (best effort; Electron-created `master.key` blobs are NOT compatible).
-//! - Linux / keychain unavailable: PBKDF2 derivation from machine identifiers,
-//!   replicating the Electron fallback exactly (same salt.bin, same input,
-//!   same iteration count) so fallback-protected data stays readable.
+//! - Linux / keychain unavailable: new data is protected by a RANDOM 32-byte
+//!   master key in `master.key` (file mode 0600) — NOT derived from machine
+//!   identifiers. The legacy PBKDF2-from-machine-id derivation (same salt.bin,
+//!   input and iteration count) is reproduced ONLY as a migration shim to keep
+//!   pre-existing `salt.bin` data readable; it never protects new data.
 //!
 //! Unlike the Electron version, a key that cannot be decrypted is NEVER
 //! deleted or regenerated — the caller surfaces `CryptoInitResult::Unreadable`

@@ -104,16 +104,19 @@ Existing format (must be preserved):
 
 - `master.key` — 32-byte key, base64-encoded, protected by Electron `safeStorage`.
 - Encrypted passwords — `base64(iv12):base64(authTag16):base64(ciphertext)`,
-  AES-256-GCM. Legacy plaintext values pass through unchanged.
-- Fallback — PBKDF2-HMAC-SHA256(appName:machineId, salt.bin, 200k, 32).
+  AES-256-GCM. Empty values are stored as `''`; legacy plaintext passes through.
+- Keychain-less installs protect the master key with a **random** 32-byte
+  `master.key` (file mode 0600). The old PBKDF2-HMAC-SHA256(appName:machineId,
+  salt.bin, 200k, 32) derivation is reproduced **only** to decrypt pre-existing
+  `salt.bin` data written by Electron; it never protects newly created data.
 
 Tauri strategy per platform:
 
 | Platform | Strategy |
 |---|---|
 | **Windows** | Electron `safeStorage` = DPAPI (current user). DPAPI blobs are readable by any process of the same user, so the Tauri build decrypts the existing `master.key` directly via `CryptUnprotectData` and re-protects new keys the same way. **Seamless migration, no data loss.** |
-| **macOS** | Electron stores the key in the Keychain ("Electron Safe Storage"). The Tauri build attempts to read that item via the Security framework; on success it re-stores the key under its own Keychain service and migrates. On failure it does **not** delete or regenerate anything: it falls back to the PBKDF2-derived key and shows a one-time warning that previously stored passwords need re-entry (same UX as the existing "key regenerated" dialog). |
-| **Linux** | Best-effort read of the Secret Service item created by Electron; identical fallback + warning behaviour. |
+| **macOS** | A random wrap key stored in the login keychain protects `master.key`. Electron-created `master.key` blobs are **not** compatible (they were DPAPI-wrapped on Windows), so an existing macOS Electron install generally cannot be opened seamlessly — the user re-enters passwords. Nothing is deleted or regenerated on failure. **Best-effort; not verified on real macOS hardware.** |
+| **Linux** | No OS-keychain integration exists (there is no Secret Service module). The master key is a random `master.key` file (0600); legacy `salt.bin` data remains readable via the PBKDF2 migration shim. **Not verified on real Linux.** |
 
 Hard rules honoured:
 
@@ -122,8 +125,12 @@ Hard rules honoured:
 - The PBKDF2 fallback reproduces the exact Electron derivation (same salt file,
   same input string, same iteration count), so fallback-protected data stays
   readable; it is never used silently when the OS store is available.
-- Decrypted passwords are never logged; `decrypt` returns `None` on any failure
-  (no oracle), exactly like the JS version.
+- Decrypted passwords are never logged. `decrypt` returns a typed
+  `DecryptOutcome` (`Absent` | `Value` | `Unreadable`) so a decryption failure is
+  never mistaken for an empty password and cannot overwrite stored ciphertext —
+  stricter than the Electron `None`-on-any-failure behaviour.
+- Plaintext passwords are not sent with the account list; the renderer fetches a
+  single password on demand via the `accounts_reveal_password` command.
 
 ## 7. User-data migration
 
@@ -186,7 +193,7 @@ On first Tauri launch:
 
 ## 12. Testing
 
-Ported to Rust (`src-tauri/tests/`):
+Ported to Rust (inline `#[cfg(test)]` modules across `src-tauri/src/`):
 
 - crypto round-trip, format, tamper cases, legacy passthrough;
 - migrations: fresh DB, idempotency, legacy DB upgrade;
