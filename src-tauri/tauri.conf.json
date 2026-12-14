@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MailShelf",
+  "version": "../package.json",
+  "identifier": "com.mailshelf.app",
+  "build": {
+    "beforeDevCommand": "npm run dev:vite",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build:vite",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws://localhost:5173 http://localhost:5173"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "license/OFL-Inter.txt",
+      "license/OFL-JetBrainsMono.txt"
+    ],
+    "category": "Utility",
+    "shortDescription": "A local-first account/email manager",
+    "longDescription": "MailShelf is a local-first account/email manager for developers and power users.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": []
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ5QkNBRDUxNzFCRTlEMTEKUldRUm5iNXhVYTI4MlcrZTBFMXMyNnNiYlZuUTMyaDZrK1FmbXBveHBLUEdiSjk4Z05pL2J2amsK",
+      "endpoints": [
+        "https://github.com/1wairesd/MailShelf/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

@@ -48,14 +48,11 @@ function AppContent() {
     if (typeof window.api === 'undefined') {
       console.error(
         '[MailShelf] window.api is UNDEFINED.\n' +
-        'Preload script did not load. Check:\n' +
-        '1. dist-electron/preload.js exists\n' +
-        '2. Electron was started AFTER tsc compiled preload.ts\n' +
-        '3. sandbox: false is set in webPreferences'
+        'The Tauri API bridge did not initialise — check that src/lib/api.ts\n' +
+        'is imported before the app renders.'
       )
       return
     }
-    console.log('[MailShelf] window.api loaded OK:', Object.keys(window.api))
     loadSettings()
     loadAccounts()
     loadStats()
@@ -70,7 +67,31 @@ function AppContent() {
         toast(`Tag rules applied: ${totalAffected} account${totalAffected !== 1 ? 's' : ''} updated`, 'success')
       }
     })
-    return () => unsub()
+    // The backend never deletes or regenerates an unreadable key — warn the
+    // user so they can restore a backup instead of silently losing passwords.
+    const unsubKey = api.app.onKeyUnreadable(() => {
+      toast(
+        'Encryption key unreadable — saved passwords cannot be decrypted. Nothing was deleted; restore a backup or re-enter passwords.',
+        'error'
+      )
+    })
+    // Backend refused to create an unprotected key (no Secret Service, etc.).
+    // Explicit refusal beats a silent security downgrade.
+    const unsubNoStore = api.app.onNoSecureStorage(() => {
+      toast(
+        'No secure key storage available — password saving is disabled. Set up a system keyring (GNOME Keyring / KWallet) or accept file-mode keys via MAILSHELF_ALLOW_INSECURE_KEY=1.',
+        'error'
+      )
+    })
+    return () => {
+      unsub()
+      unsubKey()
+      unsubNoStore()
+    }
+    // Initial data load + event subscriptions run exactly once on mount; the
+    // referenced store actions and toast are stable, so the empty dependency
+    // array is intentional.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   return (

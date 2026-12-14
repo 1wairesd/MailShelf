@@ -230,11 +230,10 @@ export const useAccountStore = create<AccountStore>()(
     updateAccount: async (id, input) => {
       try {
         const account = await api.accounts.update(id, input)
-        // Patch local state immediately — panel reflects the change without waiting for reload.
-        // Normalize password: IPC may return null for empty password, always coerce to string.
-        const patch = { ...input, ...account }
-        if (patch.password == null) patch.password = ''
-        patchAccount(set, id, patch)
+        // Patch local state with the authoritative account returned by the
+        // backend. The plaintext password is NEVER persisted to the store —
+        // Account carries only `has_password`; secrets are fetched on demand.
+        if (account) patchAccount(set, id, account)
         // Stats counters depend on status — refresh them in the background
         get().loadStats().catch(e => console.error('[store] loadStats after update failed:', e))
         // Tags list may have changed if tags were edited
@@ -284,18 +283,13 @@ export const useAccountStore = create<AccountStore>()(
 
     duplicateAccount: async (id) => {
       try {
-        const source = get().accounts.find(a => a.id === id)
-        if (!source) return null
-        const account = await api.accounts.create({
-          email: source.email.replace(/^/, 'copy-'),
-          password: source.password,
-          provider: source.provider,
-          notes: source.notes,
-          tags: [...source.tags],
-          status: source.status,
-        })
-        get().loadAccounts().catch(console.error)
-        get().loadStats().catch(console.error)
+        // Duplicated server-side: the backend copies the stored ciphertext
+        // verbatim, so the plaintext password never touches the renderer.
+        const account = await api.accounts.duplicate(id)
+        if (account) {
+          get().loadAccounts().catch(console.error)
+          get().loadStats().catch(console.error)
+        }
         return account
       } catch (err) {
         console.error('[store] duplicateAccount failed:', err)

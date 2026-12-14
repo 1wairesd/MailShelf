@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { Copy, Check, Eye, EyeOff, MoreHorizontal, Pencil, Trash2, Clock, Copy as CopyIcon, Plus, GripVertical } from 'lucide-react'
 import { cn, copyToClipboard, formatDate } from '@/lib/utils'
+import { api } from '@/lib/api'
 import { Account, AccountStatus, STATUS_CONFIG } from '@/types'
 import { useAccountStore } from '@/store/accountStore'
 import { useDragStore } from '@/store/dragStore'
@@ -43,9 +44,18 @@ export const AccountCard = React.memo(function AccountCard({ account, isSelected
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedPass, setCopiedPass] = useState(false)
   const [showPass, setShowPass] = useState(false)
+  const [revealedPass, setRevealedPass] = useState<string | null>(null)
   const [addingTag, setAddingTag] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const tagInputRef = useRef<HTMLDivElement>(null)
+
+  // Clear any revealed password when the card's account changes — the list is
+  // virtualized, so one component instance can be reused for a different
+  // account and must never carry over a transient secret.
+  useEffect(() => {
+    setShowPass(false)
+    setRevealedPass(null)
+  }, [account.id])
 
   const handleCopyEmail = async (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -58,14 +68,39 @@ export const AccountCard = React.memo(function AccountCard({ account, isSelected
     }
   }
 
+  // Reveal + copy on demand: the plaintext is fetched only when the user asks
+  // for it and is never written to app state.
   const handleCopyPass = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    const ok = await copyToClipboard(account.password)
+    if (!account.has_password) return
+    const result = await api.accounts.revealPassword(account.id)
+    if (result.state !== 'value' || !result.password) {
+      toast(result.state === 'unreadable' ? 'Password could not be decrypted' : 'No password set', 'error')
+      return
+    }
+    const ok = await copyToClipboard(result.password)
     if (ok) {
       setCopiedPass(true)
       toast('Password copied', 'success')
       setTimeout(() => setCopiedPass(false), 2000)
       touchAccount(account.id)
+    }
+  }
+
+  // Eye toggle: fetch the password only while revealed, then drop it.
+  const togglePass = async () => {
+    if (showPass) {
+      setShowPass(false)
+      setRevealedPass(null)
+      return
+    }
+    if (!account.has_password) return
+    const result = await api.accounts.revealPassword(account.id)
+    if (result.state === 'value' && result.password) {
+      setRevealedPass(result.password)
+      setShowPass(true)
+    } else {
+      toast(result.state === 'unreadable' ? 'Password could not be decrypted' : 'No password set', 'error')
     }
   }
 
@@ -110,9 +145,13 @@ export const AccountCard = React.memo(function AccountCard({ account, isSelected
     return () => document.removeEventListener('pointerdown', handler)
   }, [addingTag])
 
-  const maskedPassword = account.password
-    ? showPass ? account.password : '•'.repeat(Math.min(account.password.length, 12))
-    : '—'
+  // Masked by default. The true length is no longer exposed in the list payload,
+  // so the mask is a fixed width; the plaintext appears only while revealed.
+  const maskedPassword = !account.has_password
+    ? '—'
+    : showPass && revealedPass
+      ? revealedPass
+      : '•'.repeat(8)
 
   return (
     <div
@@ -167,7 +206,7 @@ export const AccountCard = React.memo(function AccountCard({ account, isSelected
               {maskedPassword}
             </span>
             <button
-              onClick={e => { e.stopPropagation(); setShowPass(v => !v) }}
+              onClick={e => { e.stopPropagation(); void togglePass() }}
               className="p-1 rounded text-shelf-text-subtle hover:text-shelf-text-muted transition-colors opacity-0 group-hover:opacity-100"
             >
               {showPass ? <EyeOff size={13} /> : <Eye size={13} />}
@@ -185,14 +224,16 @@ export const AccountCard = React.memo(function AccountCard({ account, isSelected
               {copiedEmail ? <Check size={13} className="text-green-400" /> : <Copy size={13} />}
             </button>
           </Tooltip>
-          <Tooltip content="Copy password">
-            <button
-              onClick={handleCopyPass}
-              className="p-1 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors"
-            >
-              {copiedPass ? <Check size={13} className="text-green-400" /> : <Copy size={13} />}
-            </button>
-          </Tooltip>
+          {account.has_password && (
+            <Tooltip content="Copy password">
+              <button
+                onClick={handleCopyPass}
+                className="p-1 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors"
+              >
+                {copiedPass ? <Check size={13} className="text-green-400" /> : <Copy size={13} />}
+              </button>
+            </Tooltip>
+          )}
           <Dropdown
             trigger={
               <button className="p-1 rounded text-shelf-text-subtle hover:text-shelf-text hover:bg-shelf-border transition-colors">

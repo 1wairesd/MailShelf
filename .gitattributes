@@ -1,0 +1,7 @@
+# Byte-exact fixtures: updater signature verification depends on the precise
+# payload.bin bytes, so git must NEVER apply line-ending conversion — autocrlf
+# turned the LF fixture into CRLF on Windows checkouts, which silently broke the
+# signature on Linux CI. Mark them binary to keep identical bytes everywhere.
+src-tauri/tests/fixtures/updater/payload.bin binary
+src-tauri/tests/fixtures/updater/payload.bin.sig binary
+src-tauri/tests/fixtures/updater/test-key.pub binary

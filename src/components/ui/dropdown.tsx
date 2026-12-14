@@ -51,8 +51,7 @@ export function Dropdown({ trigger, items, align = 'right', className }: Dropdow
       setOpen(false)
     }
     // rAF so the pointerdown that opened the menu doesn't immediately close it
-    let rafId: number
-    rafId = requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
       document.addEventListener('pointerdown', handler)
     })
     return () => {

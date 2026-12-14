@@ -1,0 +1,157 @@
+name: CI
+
+# Build-only verification. This workflow NEVER creates or publishes a GitHub
+# Release and NEVER touches updater signing — it only proves the tree compiles
+# and the lint/typecheck/test gates pass (on Linux and, for the shipping
+# Windows target, a full `tauri build --no-bundle` compile). Publishing lives
+# exclusively in release.yml, which is triggered by version tags.
+
+on:
+  push:
+    branches: [main, master, 'migration/*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+# Read-only: this workflow has no business writing to the repo.
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # ── Frontend gates: lint, typecheck, unit tests, production web build ──────
+  frontend:
+    name: Frontend · lint / typecheck / vitest / vite build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Production web build
+        run: npm run build:vite
+
+  # ── Rust backend gates: fmt, clippy (warnings are errors), tests ───────────
+  backend:
+    name: Rust · fmt / clippy / test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # rusqlite (bundled) + tauri/webkit link against these system libraries.
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev librsvg2-dev \
+            libayatana-appindicator3-dev patchelf
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+  # ── End-to-end integration: full Tauri compile, no bundle, no publish ──────
+  # Exercises beforeBuildCommand + the Rust binary + the production config merge
+  # (tauri.prod.conf.json) without producing or uploading any installer.
+  integration-build:
+    name: Tauri build check (--no-bundle)
+    runs-on: ubuntu-latest
+    needs: [frontend, backend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev librsvg2-dev \
+            libayatana-appindicator3-dev patchelf
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Tauri binary (no bundle, production CSP)
+        run: npx tauri build --no-bundle --config src-tauri/tauri.prod.conf.json
+
+  # ── Windows build verification (shipping target for the 2.0 RC) ────────────
+  # The RC ships Windows first, so CI must prove the tree compiles and the
+  # release-critical updater-signature path behaves on Windows specifically —
+  # not just Linux/macOS. `--no-bundle` compiles the frontend + Rust binary with
+  # the strict production config but produces/uploads no installer, so this job
+  # can never publish anything.
+  windows-build:
+    name: Windows build check (--no-bundle)
+    runs-on: windows-latest
+    needs: [frontend]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Tauri binary (no bundle, production CSP)
+        run: npx tauri build --no-bundle --config src-tauri/tauri.prod.conf.json
+
+      - name: Updater signature tests (Windows)
+        working-directory: src-tauri
+        run: cargo test --test updater_signature

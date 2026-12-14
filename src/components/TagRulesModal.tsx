@@ -458,6 +458,8 @@ export function TagRulesModal({ open, onClose }: TagRulesModalProps) {
       loadRules()
       loadGroups()
     }
+    // Reload whenever the modal opens; loadRules/loadGroups are stable store actions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   if (!open) return null

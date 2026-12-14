@@ -10,7 +10,7 @@
 
 ![Platform](https://img.shields.io/badge/платформа-Windows%20%7C%20macOS%20%7C%20Linux-blue)
 ![License](https://img.shields.io/badge/лицензия-MIT-green)
-![Electron](https://img.shields.io/badge/Electron-28-47848F)
+![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)
 
 </div>
 
@@ -65,9 +65,9 @@ MailShelf — десктопное приложение для хранения 
 
 - **Импорт / Экспорт** — форматы JSON и CSV для переносимых резервных копий
 - **Горячие клавиши** — полная навигация с клавиатуры, нажми `?` чтобы увидеть все
-- **Шифрование** — пароли шифруются AES-256-GCM, ключ защищён системным хранилищем (DPAPI / Keychain / libsecret)
+- **Шифрование** — пароли шифруются AES-256-GCM, ключ защищён системным хранилищем (DPAPI на Windows, Keychain на macOS; резервный вариант на PBKDF2 там, где нет хранилища)
 - **Виртуализированный список** — тысячи аккаунтов без тормозов
-- **Проверка обновлений** — при запуске проверяет GitHub Releases; скачивает и устанавливает обновления в фоне по подтверждению
+- **Проверка обновлений** — при запуске проверяет GitHub Releases и открывает страницу загрузки (обновления никогда не устанавливаются автоматически)
 
 ---
 
@@ -152,24 +152,25 @@ MailShelf — десктопное приложение для хранения 
 | Настройки | `settings.json` в той же папке, что и база данных |
 
 - Пароли шифруются **AES-256-GCM** перед сохранением
-- Ключ шифрования хранится в системном хранилище через Electron `safeStorage`
-- Автообновление скачивает файлы с GitHub Releases по HTTPS — никакой другой сетевой активности нет
-- Обновления скачиваются в фоне и устанавливаются только после нажатия **Restart & Install**
+- Ключ шифрования защищён системным хранилищем — DPAPI на Windows, логический Keychain на macOS — с резервным вариантом на PBKDF2 там, где хранилище недоступно
+- Проверка обновлений обращается к GitHub Releases API по HTTPS — никакой другой сетевой активности нет
+- Обновления никогда не устанавливаются автоматически; проверка обновлений открывает страницу релиза, чтобы ты скачал файл вручную
 
 ---
 
 ## Сборка из исходников
 
-**Требования:** Node.js 18+
+**Требования:** Node.js 18+, Rust (стабильный) и платформенные зависимости Tauri (WebView2 на Windows, WebKitGTK на Linux).
 
 ```bash
-git clone https://github.com/yourname/mailshelf.git
-cd mailshelf
+git clone https://github.com/1wairesd/MailShelf.git
+cd MailShelf
 npm install
-npm run dev          # режим разработки
-npm run dist:win     # сборка Windows installer + portable
-npm run dist:mac     # сборка macOS DMG
-npm run dist:linux   # сборка Linux AppImage + deb
+npm run dev                                      # режим разработки (Vite + Tauri)
+npm run build                                    # продакшн-сборка + бандл для этой платформы
+npm run tauri build -- --bundles nsis            # Windows installer
+npm run tauri build -- --bundles dmg             # macOS DMG
+npm run tauri build -- --bundles appimage,deb    # Linux
 ```
 
 ---
@@ -204,7 +205,7 @@ npm run release:stable         # 1.0.1-beta.3 → 1.0.1 (promote в stable)
 
 ## Стек технологий
 
-Electron · React · TypeScript · Tailwind CSS · SQLite (better-sqlite3) · Zustand
+Tauri · Rust · React · TypeScript · Tailwind CSS · SQLite (rusqlite) · Zustand
 
 ---
 

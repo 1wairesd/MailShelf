@@ -18,7 +18,12 @@ export type SortOrder = 'asc' | 'desc'
 export interface Account {
   id: string
   email: string
-  password: string
+  /**
+   * Whether a password is stored. The plaintext is NEVER part of this payload
+   * — list/detail commands carry only this flag. Fetch the secret on demand via
+   * `api.accounts.revealPassword(id)` so it never resides in the store.
+   */
+  has_password: boolean
   provider: string
   notes: string
   tags: string[]
@@ -27,6 +32,12 @@ export interface Account {
   updated_at: string
   last_used_at: string | null
   archived_at: string | null
+}
+
+/** Result of an on-demand password reveal (mirrors models.rs RevealPasswordResult). */
+export interface RevealPasswordResult {
+  state: 'value' | 'absent' | 'unreadable'
+  password?: string | null
 }
 
 export interface CreateAccountInput {
