@@ -39,21 +39,67 @@ signed with it to end users.
 
 ## Creating PRODUCTION signing keys
 
-Run these on a trusted machine, ideally offline, and never inside the repo
-checkout that gets published:
+> Run these on a trusted machine, ideally offline, and **never** inside the repo
+> checkout that gets published. Do not let the private key touch git, a shared
+> drive, or a developer laptop after setup.
 
 ```sh
 # Prompts for a strong passphrase. Writes <name>.key (private) and <name>.key.pub.
 npx tauri signer generate -w ~/secrets/mailshelf-updater.key
 ```
 
-1. Record the printed **public key** and paste it into `tauri.conf.json` →
-   `plugins.updater.pubkey` (replace the temp key above). Commit that change;
-   the public key is safe to publish.
+The command prints a **public key** block that looks like:
+
+```
+Public keys:
+  dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFCMkY...
+```
+
+1. Copy that printed public key (the single `dW50cnVzdGVk…` line) into
+   `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`, replacing the temp key
+   shown above. Commit that change — the public key is safe to publish. (You can
+   also recover it later from the `<name>.key.pub` file with
+   `npx tauri signer sign` … or by base64-encoding the two-line pub file.)
 2. Treat the **private key** (`*.key`) + its passphrase as crown jewels. If the
    private key or passphrase is lost, you can never publish an update that
    existing installs will accept, and you cannot rotate it without forcing every
    user to reinstall.
+
+### Wiring the secrets into GitHub Actions
+
+`.github/workflows/release.yml` reads exactly **two** repository secrets and maps
+them to the environment variables `tauri build` expects
+(`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`). Create them
+under **Settings → Secrets and variables → Actions → New repository secret**:
+
+| Secret name (exact) | Value |
+|---|---|
+| `TAURI_UPDATER_PRIVATE_KEY` | The **entire contents** of `mailshelf-updater.key` (the private-key file), pasted verbatim including the `untrusted comment` line. |
+| `TAURI_UPDATER_PRIVATE_KEY_PASSWORD` | The passphrase you typed during `tauri signer generate`. |
+
+Notes:
+- The workflow's "Require updater signing secrets" step fails the build early if
+  `TAURI_UPDATER_PRIVATE_KEY` is empty, so a mis-configured repo can never ship an
+  unsigned update by accident.
+- Repository **variables** (Settings → Secrets and variables → Actions →
+  Variables) are *not* what you want here — these must be *secrets*.
+- If the org uses environment protection rules, add both secrets to the
+  environment the workflow targets, or leave the workflow on repo-level secrets.
+
+### Verify the wiring before the first real release
+
+On a throwaway branch/tag you can confirm the whole chain without shipping to
+users:
+
+```sh
+# 1. Sign a dummy file with the production private key and confirm it verifies
+#    against the public key you just put in tauri.conf.json:
+echo test > /tmp/probe.bin
+npx tauri signer sign -f ~/secrets/mailshelf-updater.key -p '<passphrase>' /tmp/probe.bin
+# 2. The in-app updater runs src-tauri/tests/updater_signature.rs (minisign
+#    verify against the embedded pubkey) as part of `cargo test` — keep it green.
+cd src-tauri && cargo test updater_signature
+```
 
 ### Secure storage of the private key
 
