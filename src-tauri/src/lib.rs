@@ -144,6 +144,12 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         // user restores a backup or re-enters them.
         let _ = handle.emit("app:key-unreadable", ());
     }
+    if crypto_result == crypto::CryptoInitResult::NoProtection {
+        // No OS secret storage and no existing key: the app deliberately did
+        // NOT create an unprotected master key (no silent security downgrade).
+        // The frontend tells the user how to proceed.
+        let _ = handle.emit("app:no-secure-storage", ());
+    }
 
     Ok(())
 }

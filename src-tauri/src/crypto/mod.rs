@@ -14,16 +14,21 @@
 //!   itself only ever handles DPAPI blobs.
 //! - macOS: a random wrap key kept in the login keychain wraps the master key
 //!   (best effort; Electron-created `master.key` blobs are NOT compatible).
-//! - Linux / keychain unavailable: new data is protected by a RANDOM 32-byte
-//!   master key in `master.key` (file mode 0600) — NOT derived from machine
-//!   identifiers. The legacy PBKDF2-from-machine-id derivation (same salt.bin,
-//!   input and iteration count) is reproduced ONLY as a migration shim to keep
-//!   pre-existing `salt.bin` data readable; it never protects new data.
+//! - Linux: the freedesktop Secret Service (GNOME Keyring / KWallet, via the
+//!   `keyring` crate) wraps the master key the same way as the macOS keychain.
+//! - No OS secret storage: existing random `master.key` files (0600) stay
+//!   readable and legacy `salt.bin` data keeps its PBKDF2 migration shim, but a
+//!   FRESH install is refused ([`CryptoInitResult::NoProtection`]) instead of
+//!   silently downgrading to an unprotected key file. Only an explicit opt-in
+//!   (`MAILSHELF_ALLOW_INSECURE_KEY=1`) creates the 0600 file, and it is
+//!   logged as a security downgrade.
 //!
 //! Unlike the Electron version, a key that cannot be decrypted is NEVER
 //! deleted or regenerated — the caller surfaces `CryptoInitResult::Unreadable`
 //! and the user can recover from a backup without silent data loss.
 
+#[cfg(target_os = "linux")]
+mod linux_secret;
 #[cfg(target_os = "macos")]
 mod mac_keychain;
 #[cfg(windows)]
@@ -85,6 +90,12 @@ pub enum CryptoInitResult {
     Created,
     /// OS keychain unavailable; key derived via PBKDF2 fallback.
     Fallback,
+    /// No OS secret storage and no existing key: a fresh unprotected key was
+    /// NOT created (that would be a silent security downgrade). The app runs,
+    /// but password storage stays disabled until the user either makes a
+    /// secret store available or explicitly opts into file-mode protection
+    /// (`MAILSHELF_ALLOW_INSECURE_KEY=1`).
+    NoProtection,
     /// A key file exists but could not be decrypted. It was NOT deleted or
     /// replaced — previously-encrypted passwords stay unreadable until the
     /// user restores a backup.
@@ -97,6 +108,7 @@ impl CryptoInitResult {
             CryptoInitResult::Loaded => "loaded",
             CryptoInitResult::Created => "created",
             CryptoInitResult::Fallback => "fallback",
+            CryptoInitResult::NoProtection => "no-protection",
             CryptoInitResult::Unreadable => "unreadable",
         }
     }
@@ -172,9 +184,23 @@ impl CryptoStore {
                     }
                 }
 
-                // (c) Fresh install, no keychain: generate a RANDOM master key
-                //     protected by file permissions (0o600 on unix). It is NOT
-                //     derived from public machine identifiers.
+                // (c) Fresh install, no OS protection. Writing a bare random
+                //     key file here would be a SILENT security downgrade — a
+                //     0600 plaintext key is not equivalent to DPAPI/Keychain
+                //     protection. Refuse unless the user explicitly opted in.
+                if !insecure_key_opt_in(std::env::var("MAILSHELF_ALLOW_INSECURE_KEY").ok()) {
+                    log::error!(
+                        "No OS secret storage available; refusing to create an unprotected \
+                         master key. Install a Secret Service provider (GNOME Keyring, KWallet), \
+                         or set MAILSHELF_ALLOW_INSECURE_KEY=1 to accept file-mode (0600) \
+                         protection explicitly."
+                    );
+                    return (Self { key: None }, CryptoInitResult::NoProtection);
+                }
+                log::warn!(
+                    "Creating an UNPROTECTED master key file (0600) because the user opted in \
+                     via MAILSHELF_ALLOW_INSECURE_KEY — any process of this user can read it."
+                );
                 match create_random_key_file(&key_path) {
                     Ok(key) => (Self { key: Some(key) }, CryptoInitResult::Created),
                     Err(err) => {
@@ -274,6 +300,15 @@ enum Backend {
     Dpapi,
     #[cfg(target_os = "macos")]
     Keychain,
+    #[cfg(target_os = "linux")]
+    SecretService,
+}
+
+/// True only when the environment value is the exact opt-in `"1"`. Pure so it
+/// can be unit-tested on every platform (the Linux init path itself only
+/// compiles/runs where no OS backend exists).
+fn insecure_key_opt_in(env_val: Option<String>) -> bool {
+    env_val.as_deref() == Some("1")
 }
 
 /// Which OS-level key protection (if any) this platform offers.
@@ -288,7 +323,15 @@ fn protection_backend() -> Option<Backend> {
             None
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        if linux_secret::available() {
+            Some(Backend::SecretService)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -307,6 +350,8 @@ fn read_protected_key(path: &Path, backend: Backend) -> Result<Zeroizing<Vec<u8>
         }
         #[cfg(target_os = "macos")]
         Backend::Keychain => mac_keychain::unwrap(&blob)?,
+        #[cfg(target_os = "linux")]
+        Backend::SecretService => linux_secret::unwrap(&blob)?,
     };
     if recovered.len() != KEY_LENGTH {
         return Err(AppError::Crypto("Invalid key length".into()));
@@ -322,6 +367,8 @@ fn create_protected_key(path: &Path, backend: Backend) -> Result<Zeroizing<Vec<u
         Backend::Dpapi => win_dpapi::protect(BASE64.encode(key.as_slice()).as_bytes())?,
         #[cfg(target_os = "macos")]
         Backend::Keychain => mac_keychain::wrap(key.as_slice())?,
+        #[cfg(target_os = "linux")]
+        Backend::SecretService => linux_secret::wrap(key.as_slice())?,
     };
     write_private_file(path, &blob)?;
     Ok(key)
@@ -650,5 +697,24 @@ mod tests {
         assert!(read_random_key_file(&key_path).is_err());
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn insecure_key_opt_in_requires_exact_one() {
+        assert!(insecure_key_opt_in(Some("1".into())));
+        assert!(!insecure_key_opt_in(Some("0".into())));
+        assert!(!insecure_key_opt_in(Some("true".into())));
+        assert!(!insecure_key_opt_in(Some(String::new())));
+        assert!(!insecure_key_opt_in(None));
+    }
+
+    #[test]
+    fn init_result_status_strings_are_stable() {
+        // `app_get_crypto_status` exposes these to the frontend; keep them fixed.
+        assert_eq!(CryptoInitResult::Loaded.as_str(), "loaded");
+        assert_eq!(CryptoInitResult::Created.as_str(), "created");
+        assert_eq!(CryptoInitResult::Fallback.as_str(), "fallback");
+        assert_eq!(CryptoInitResult::NoProtection.as_str(), "no-protection");
+        assert_eq!(CryptoInitResult::Unreadable.as_str(), "unreadable");
     }
 }

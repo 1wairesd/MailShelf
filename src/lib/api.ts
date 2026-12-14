@@ -83,6 +83,7 @@ declare global {
         openExternal: (url: string) => Promise<void>
         getCryptoStatus: () => Promise<string>
         onKeyUnreadable: (cb: () => void) => () => void
+        onNoSecureStorage: (cb: () => void) => () => void
       }
       updater: {
         check: () => Promise<UpdateCheckInfo>
@@ -198,6 +199,9 @@ const impl: Window['api'] = {
     // Emitted by the backend when master.key exists but cannot be decrypted.
     // The key is never deleted or replaced — the user is warned instead.
     onKeyUnreadable: (cb) => subscribe('app:key-unreadable', cb),
+    // Emitted when no OS secret storage exists and a fresh unprotected key
+    // was deliberately refused (Linux without Secret Service, etc.).
+    onNoSecureStorage: (cb) => subscribe('app:no-secure-storage', cb),
   },
 
   updater: {

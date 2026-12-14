@@ -116,12 +116,18 @@ Tauri strategy per platform:
 |---|---|
 | **Windows** | Electron `safeStorage` = DPAPI (current user). DPAPI blobs are readable by any process of the same user, so the Tauri build decrypts the existing `master.key` directly via `CryptUnprotectData` and re-protects new keys the same way. **Seamless migration, no data loss.** |
 | **macOS** | A random wrap key stored in the login keychain protects `master.key`. Electron-created `master.key` blobs are **not** compatible (they were DPAPI-wrapped on Windows), so an existing macOS Electron install generally cannot be opened seamlessly — the user re-enters passwords. Nothing is deleted or regenerated on failure. **Best-effort; not verified on real macOS hardware.** |
-| **Linux** | No OS-keychain integration exists (there is no Secret Service module). The master key is a random `master.key` file (0600); legacy `salt.bin` data remains readable via the PBKDF2 migration shim. **Not verified on real Linux.** |
+| **Linux** | The freedesktop **Secret Service** (GNOME Keyring / KWallet) is integrated via the `keyring` crate (zbus backend, `crypto/linux_secret.rs`): a random wrap key lives in the secret store and wraps `master.key` — same pattern as macOS. If no Secret Service provider is reachable, a **fresh install is explicitly refused** (`CryptoInitResult::NoProtection`, event `app:no-secure-storage`) instead of silently writing an unprotected key; existing random `master.key` (0600) files and legacy `salt.bin` data stay readable. File-mode creation only happens with the loud, per-user opt-in `MAILSHELF_ALLOW_INSECURE_KEY=1` — a 0600 plaintext key is **not** equivalent to DPAPI and is logged as a downgrade. **Not runtime-tested on a live Linux desktop yet** (compile-checked for `x86_64-unknown-linux-gnu` incl. the Secret Service arms; CI builds the AppImage but cannot exercise D-Bus). |
 
 Hard rules honoured:
 
 - A key is never deleted or regenerated on a decrypt failure.
 - "No key", "keychain unavailable" and "data corrupted" are distinct states.
+- No silent security downgrade: where no OS secret store exists, MailShelf
+  refuses to create an unprotected key rather than quietly falling back to one
+  (the `MAILSHELF_ALLOW_INSECURE_KEY=1` opt-in is explicit and logged).
+  A user-passphrase-protected key mode was considered as the alternative but
+  deferred: it needs a new unlock UI and a per-session key lifecycle, whereas
+  the refusal path keeps the guarantee with no half-tested crypto surface.
 - The PBKDF2 fallback reproduces the exact Electron derivation (same salt file,
   same input string, same iteration count), so fallback-protected data stays
   readable; it is never used silently when the OS store is available.
@@ -222,6 +228,10 @@ implementation until the transition window closes.
 1. **macOS/Linux key migration is best-effort** — if the Electron keychain item
    cannot be read, the user gets a warning and must re-enter passwords (data is
    never destroyed; the legacy app remains available for manual key export).
+   The Linux Secret Service backend is integrated and compile-verified for
+   `x86_64-unknown-linux-gnu`, but **not yet exercised on a live Linux desktop
+   with a running keyring provider** — no platform-compatibility claim is made
+   until that manual test passes.
 2. **Updater relaunch on macOS/Linux is manual** — the update is downloaded,
    signature-verified and applied in place, but the user must restart the app
    (Windows relaunches automatically; see §10).

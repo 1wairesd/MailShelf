@@ -75,9 +75,18 @@ function AppContent() {
         'error'
       )
     })
+    // Backend refused to create an unprotected key (no Secret Service, etc.).
+    // Explicit refusal beats a silent security downgrade.
+    const unsubNoStore = api.app.onNoSecureStorage(() => {
+      toast(
+        'No secure key storage available — password saving is disabled. Set up a system keyring (GNOME Keyring / KWallet) or accept file-mode keys via MAILSHELF_ALLOW_INSECURE_KEY=1.',
+        'error'
+      )
+    })
     return () => {
       unsub()
       unsubKey()
+      unsubNoStore()
     }
   }, [])
 
