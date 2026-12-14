@@ -88,6 +88,10 @@ function AppContent() {
       unsubKey()
       unsubNoStore()
     }
+    // Initial data load + event subscriptions run exactly once on mount; the
+    // referenced store actions and toast are stable, so the empty dependency
+    // array is intentional.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   return (
