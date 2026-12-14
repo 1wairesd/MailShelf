@@ -41,7 +41,8 @@ fn fixtures_dir() -> PathBuf {
 fn embedded_pubkey_b64() -> String {
     let conf = fs::read_to_string(manifest_dir().join("tauri.conf.json"))
         .expect("tauri.conf.json must be readable");
-    let json: serde_json::Value = serde_json::from_str(&conf).expect("tauri.conf.json is valid JSON");
+    let json: serde_json::Value =
+        serde_json::from_str(&conf).expect("tauri.conf.json is valid JSON");
     json["plugins"]["updater"]["pubkey"]
         .as_str()
         .expect("plugins.updater.pubkey present")
@@ -49,7 +50,8 @@ fn embedded_pubkey_b64() -> String {
 }
 
 fn payload_bytes() -> Vec<u8> {
-    fs::read(fixtures_dir().join("payload.bin")).expect("payload.bin fixture present — see module doc to regenerate")
+    fs::read(fixtures_dir().join("payload.bin"))
+        .expect("payload.bin fixture present — see module doc to regenerate")
 }
 
 /// The real `*.sig` file content (base64 of the minisign text block).
@@ -85,8 +87,12 @@ fn verify_signature(data: &[u8], signature_b64: &str, pubkey_b64: &str) -> Resul
 
 #[test]
 fn valid_signature_is_accepted() {
-    verify_signature(&payload_bytes(), &valid_signature_b64(), &embedded_pubkey_b64())
-        .expect("a genuine signature over the payload must verify");
+    verify_signature(
+        &payload_bytes(),
+        &valid_signature_b64(),
+        &embedded_pubkey_b64(),
+    )
+    .expect("a genuine signature over the payload must verify");
 }
 
 #[test]
@@ -120,7 +126,12 @@ fn missing_signature_is_rejected() {
     // No signature at all (empty manifest field).
     assert!(verify_signature(&payload_bytes(), "", &embedded_pubkey_b64()).is_err());
     // A garbage, non-signature blob.
-    assert!(verify_signature(&payload_bytes(), "not-a-minisign-signature", &embedded_pubkey_b64()).is_err());
+    assert!(verify_signature(
+        &payload_bytes(),
+        "not-a-minisign-signature",
+        &embedded_pubkey_b64()
+    )
+    .is_err());
 }
 
 #[test]
