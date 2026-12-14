@@ -47,6 +47,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Safety rail (docs/SIGNING.md): the throwaway keypair used to exercise the
+      # signing pipeline during the Tauri migration must NEVER reach end users.
+      # Without this guard, a release would still build if someone left the test
+      # pubkey in tauri.conf.json and pasted the matching temp private key into
+      # the secret — shipping installers signed by a disposable key. Fail fast.
+      - name: Reject test-only updater signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEMP_PUBKEY="dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBCOTc2NzFFRUY2RUIyOTkKUldTWnNtN3ZIbWVYQy9HR2VTbmtxbHNSV2R4eTVLbTRjc21HY1Y4V2QwZzRvVjZFMXhtU3lPM1EK"
+          PUBKEY="$(node -p "require('./src-tauri/tauri.conf.json').plugins.updater.pubkey")"
+          if [ "$PUBKEY" = "$TEMP_PUBKEY" ]; then
+            echo "::error::tauri.conf.json still embeds the TEST-ONLY updater public key (minisign id 0B97671EEF6EB299). Replace plugins.updater.pubkey with the production key before publishing a release. See docs/SIGNING.md."
+            exit 1
+          fi
+
       - name: Require updater signing secrets
         env:
           UPDATER_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
