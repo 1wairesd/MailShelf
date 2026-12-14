@@ -17,7 +17,13 @@ use crate::error::Result;
 pub const MARKER_FILE: &str = "migration.marker";
 pub const DB_FILE: &str = "mailshelf.db";
 const LEGACY_APP_NAME: &str = "MailShelf";
-const MIGRATABLE_FILES: [&str; 3] = ["settings.json", "master.key", "salt.bin"];
+// settings.json and salt.bin are copied verbatim. master.key is handled by
+// `import_master_key` instead: Electron >= 25 (Chromium os_crypt) wraps it in a
+// `v10` AES-GCM blob the runtime DPAPI loader cannot read, so it must be
+// translated rather than copied. Chromium's `Local State` (Windows) holds the
+// DPAPI-wrapped AES key needed for that translation and is read, never copied.
+const MIGRATABLE_FILES: [&str; 2] = ["settings.json", "salt.bin"];
+const LEGACY_LOCAL_STATE: &str = "Local State";
 
 /// The Electron app's userData directory on this platform, if determinable.
 pub fn legacy_data_dir() -> Option<PathBuf> {
@@ -80,6 +86,8 @@ fn migrate_from(target_dir: &Path, legacy: Option<&Path>) -> Result<()> {
         log::info!("[Migration] Copied database from {}", legacy.display());
     }
 
+    import_master_key(legacy, target_dir)?;
+
     for name in MIGRATABLE_FILES {
         let src = legacy.join(name);
         let dst = target_dir.join(name);
@@ -105,30 +113,96 @@ fn write_marker(marker: &Path) -> Result<()> {
 
 /// Copy the legacy database into `target`, preferring `VACUUM INTO` from a
 /// read-only connection (consolidates WAL into one file, guarantees a
-/// consistent snapshot). Falls back to a raw file copy if the read-only open
-/// fails (e.g. locked WAL shm file).
+/// consistent snapshot). Falls back to a raw file copy (+ any `-wal`) if the
+/// read-only open fails OR the VACUUM errors (e.g. a locked / unrecoverable WAL
+/// from a crashed Electron session), so an un-checkpointed row is never lost.
 fn copy_database(src: &Path, target: &Path) -> Result<()> {
-    match crate::database::open_readonly(src) {
-        Ok(conn) => {
-            // VACUUM INTO doesn't accept bound parameters; the path comes from
-            // our own app-data dir, not user input. Single quotes are doubled.
-            let quoted = target.to_string_lossy().replace('\'', "''");
-            conn.execute_batch(&format!("VACUUM INTO '{quoted}'"))?;
-            Ok(())
-        }
+    let vacuum = crate::database::open_readonly(src).and_then(|conn| {
+        // VACUUM INTO doesn't accept bound parameters; the path comes from
+        // our own app-data dir, not user input. Single quotes are doubled.
+        let quoted = target.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{quoted}'"))
+    });
+    match vacuum {
+        Ok(()) => Ok(()),
         Err(err) => {
-            log::warn!("[Migration] VACUUM INTO failed ({err}); falling back to file copy");
-            fs::copy(src, target)?;
-            // If a WAL file exists, the latest data may live there — copy it
-            // too so SQLite can recover on first open.
-            let wal = src.with_extension("db-wal");
-            if wal.exists() {
-                let wal_target = target.with_extension("db-wal");
-                fs::copy(&wal, &wal_target)?;
-            }
-            Ok(())
+            log::warn!("[Migration] VACUUM INTO unusable ({err}); falling back to file copy");
+            copy_database_files(src, target)
         }
     }
+}
+
+/// Raw copy of the database plus any side-by-side write-ahead log so SQLite
+/// recovers the un-checkpointed frames on first (read-write) open at the target.
+fn copy_database_files(src: &Path, target: &Path) -> Result<()> {
+    fs::copy(src, target)?;
+    let wal = src.with_extension("db-wal");
+    if wal.exists() {
+        fs::copy(&wal, target.with_extension("db-wal"))?;
+        log::info!("[Migration] Copied un-checkpointed WAL alongside the database");
+    }
+    Ok(())
+}
+
+/// Import the legacy `master.key` into `target_dir`, translating Electron's
+/// Chromium os_crypt `v10` wrapper (Windows, Electron >= 25) into the native
+/// DPAPI protection scheme so the runtime loader reads it unchanged.
+///
+/// Idempotent (skips when a target key already exists) and never destructive:
+/// if the blob cannot be translated the ORIGINAL bytes are copied so
+/// `CryptoStore::init` reports `Unreadable` and the user can recover from a
+/// backup, instead of a fresh key silently replacing (and orphaning) the old
+/// encrypted passwords.
+#[cfg(windows)]
+fn import_master_key(legacy: &Path, target_dir: &Path) -> Result<()> {
+    let src = legacy.join(crate::crypto::KEY_FILE);
+    let dst = target_dir.join(crate::crypto::KEY_FILE);
+    if !src.exists() || dst.exists() {
+        return Ok(());
+    }
+
+    let blob = fs::read(&src)?;
+    if !crate::crypto::is_chromium_master_key(&blob) {
+        // Raw DPAPI blob (old Electron, or an already-Tauri key): copy as-is.
+        fs::copy(&src, &dst)?;
+        log::info!("[Migration] Copied master.key (DPAPI)");
+        return Ok(());
+    }
+
+    let recovered = match fs::read(legacy.join(LEGACY_LOCAL_STATE)) {
+        Ok(ls) => crate::crypto::recover_chromium_master_key(&blob, &ls),
+        Err(err) => Err(crate::error::AppError::Crypto(format!(
+            "cannot read Local State: {err}"
+        ))),
+    };
+    match recovered {
+        Ok(key) => {
+            crate::crypto::write_dpapi_protected_key(&dst, &key)?;
+            log::info!("[Migration] Re-protected Electron os_crypt master.key as DPAPI");
+        }
+        Err(err) => {
+            log::error!(
+                "[Migration] Could not translate Electron master.key ({err}); copying raw so \
+                 the key stays recoverable instead of being silently replaced"
+            );
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Non-Windows Electron stored `master.key` as a plain random file (Linux) or a
+/// Keychain-wrapped blob (macOS); copy it verbatim and let the runtime loader
+/// handle it (Linux reads the plain file; macOS is documented as incompatible).
+#[cfg(not(windows))]
+fn import_master_key(legacy: &Path, target_dir: &Path) -> Result<()> {
+    let src = legacy.join(crate::crypto::KEY_FILE);
+    let dst = target_dir.join(crate::crypto::KEY_FILE);
+    if src.exists() && !dst.exists() {
+        fs::copy(&src, &dst)?;
+        log::info!("[Migration] Copied master.key");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -233,6 +307,39 @@ mod tests {
         migrate_from(&target, None).unwrap();
         assert!(target.join(MARKER_FILE).exists());
         assert!(!target.join(DB_FILE).exists());
+        fs::remove_dir_all(&target).ok();
+    }
+
+    /// A run interrupted AFTER copying some files but BEFORE the marker must
+    /// resume on the next start and finish — every file ends up present and the
+    /// file already at the target is never clobbered.
+    #[test]
+    fn interrupted_migration_resumes_and_completes() {
+        let legacy = seed_legacy();
+        let target = unique_dir("target");
+
+        // Simulate a crash mid-migration: only settings.json got written, no
+        // marker yet, database/key/salt are still missing.
+        fs::write(target.join("settings.json"), b"partial").unwrap();
+
+        migrate_from(&target, Some(legacy.as_path())).unwrap();
+
+        // The remaining files were migrated and the marker was written last.
+        assert!(target.join(DB_FILE).exists(), "database must be copied on resume");
+        assert!(target.join("master.key").exists(), "key must be copied on resume");
+        assert!(target.join("salt.bin").exists(), "salt must be copied on resume");
+        assert!(target.join(MARKER_FILE).exists(), "marker must be written last");
+        // The file already present at the target was left untouched.
+        assert_eq!(fs::read(target.join("settings.json")).unwrap(), b"partial");
+
+        // A valid, queryable database proves the copy ran exactly once.
+        let conn = rusqlite::Connection::open(target.join(DB_FILE)).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "exactly one migrated account");
+
+        fs::remove_dir_all(&legacy).ok();
         fs::remove_dir_all(&target).ok();
     }
 

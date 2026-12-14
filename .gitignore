@@ -8,6 +8,9 @@ release/
 src-tauri/target/
 src-tauri/gen/
 
+# Isolated git worktrees (e.g. the Electron baseline used for verification)
+.worktrees/
+
 *.db
 *.db-shm
 *.db-wal

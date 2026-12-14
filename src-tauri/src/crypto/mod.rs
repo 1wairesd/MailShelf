@@ -5,9 +5,13 @@
 //! AES-256-GCM. Empty strings are stored as `''` (never encrypted).
 //!
 //! Key protection strategy:
-//! - Windows: DPAPI (CryptProtectData) — same mechanism as Electron
-//!   safeStorage, so `master.key` files created by the Electron version
-//!   decrypt seamlessly.
+//! - Windows: DPAPI (CryptProtectData). NOTE: Electron 25+ does NOT use raw
+//!   DPAPI for `safeStorage` — it wraps the master key in a Chromium os_crypt
+//!   `v10` AES-GCM blob whose AES key lives, DPAPI-wrapped, in Chromium's
+//!   `Local State`. `data_migration` translates that blob into this native
+//!   DPAPI form at migration time (see `recover_chromium_master_key`), so
+//!   Electron-created `master.key` files become readable here; the runtime
+//!   itself only ever handles DPAPI blobs.
 //! - macOS: a random wrap key kept in the login keychain wraps the master key
 //!   (best effort; Electron-created `master.key` blobs are NOT compatible).
 //! - Linux / keychain unavailable: new data is protected by a RANDOM 32-byte
@@ -206,8 +210,10 @@ impl CryptoProvider for CryptoStore {
             .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
             .map_err(|_| AppError::Crypto("Encryption failed".into()))?;
 
-        // aes-gcm's seal output is tag(16) || ciphertext.
-        let (tag, ciphertext) = sealed.split_at(AUTH_TAG_LENGTH);
+        // aes-gcm's seal output is ciphertext || tag(16). Electron/Node stores
+        // base64(iv):base64(authTag):base64(ciphertext), so split the tag off the
+        // END to stay byte-compatible with the Electron app.
+        let (ciphertext, tag) = sealed.split_at(sealed.len() - AUTH_TAG_LENGTH);
         Ok(Some(format!(
             "{}:{}:{}",
             BASE64.encode(&iv),
@@ -244,8 +250,12 @@ impl CryptoProvider for CryptoStore {
 
         let cipher = Aes256Gcm::new_from_slice(key.as_slice())
             .map_err(|_| AppError::Crypto("Invalid key length".into()))?;
-        let mut sealed = tag;
-        sealed.extend_from_slice(&ciphertext_bytes);
+        // RustCrypto's open() wants ciphertext || tag; the stored field order is
+        // iv:authTag:ciphertext, so append the tag AFTER the ciphertext. This is
+        // what makes an Electron-produced ciphertext (Node's tag is its own
+        // field, not appended) decrypt correctly here.
+        let mut sealed = ciphertext_bytes;
+        sealed.extend_from_slice(&tag);
 
         match cipher.decrypt(Nonce::from_slice(&iv), sealed.as_slice()) {
             Ok(plaintext) => Ok(DecryptOutcome::Value(
@@ -324,6 +334,92 @@ fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
+
+// ─── Electron safeStorage (Chromium os_crypt) import — Windows only ───────────
+//
+// The module header claims Windows DPAPI matches Electron safeStorage. That is
+// only true for OLD Electron releases. Electron 25+ (Chromium 111+) switched
+// `safeStorage` to Chromium's os_crypt: on Windows a blob is
+//   "v10" || nonce(12) || AES-256-GCM(plaintext) || tag(16)
+// where the AES-256 key is itself stored in Chromium's `Local State` as
+//   os_crypt.encrypted_key = base64( "DPAPI" || CryptProtectData(aes_key) )
+// and the Electron implementation encrypted the master key as
+//   safeStorage.encryptString(masterKey.toString('base64'))
+// so the GCM plaintext is base64(master_key), NOT the raw key bytes.
+//
+// The functions below recover that 32-byte master key so migration can
+// re-protect it as a native DPAPI blob (see `data_migration`). This is the
+// only place that understands Electron's on-disk crypto wrapper.
+
+/// True when a `master.key` blob is a Chromium os_crypt `v10` wrapper rather
+/// than a raw DPAPI blob (the case old Electron and Tauri itself produce).
+#[cfg(windows)]
+pub(crate) fn is_chromium_master_key(blob: &[u8]) -> bool {
+    blob.starts_with(b"v10")
+}
+
+/// Recover the 32-byte master key from an Electron `v10` `master.key` plus the
+/// Chromium `Local State` JSON that wraps the AES key with DPAPI. Pure
+/// transformation — reads nothing from disk, so it is unit-testable.
+#[cfg(windows)]
+pub(crate) fn recover_chromium_master_key(
+    blob: &[u8],
+    local_state: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    const DPAPI_MAGIC: &[u8] = b"DPAPI";
+    const V10_PREFIX: usize = 3;
+
+    let json: serde_json::Value = serde_json::from_slice(local_state)
+        .map_err(|e| AppError::Crypto(format!("Local State is not valid JSON: {e}")))?;
+    let enc_key_b64 = json
+        .get("os_crypt")
+        .and_then(|o| o.get("encrypted_key"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Crypto("Local State has no os_crypt.encrypted_key".into()))?;
+    let enc_key = BASE64
+        .decode(enc_key_b64)
+        .map_err(|e| AppError::Crypto(format!("os_crypt.encrypted_key is not base64: {e}")))?;
+    if enc_key.len() < DPAPI_MAGIC.len() || &enc_key[..DPAPI_MAGIC.len()] != DPAPI_MAGIC {
+        return Err(AppError::Crypto(
+            "os_crypt.encrypted_key lacks the DPAPI prefix".into(),
+        ));
+    }
+    let aes_key = win_dpapi::unprotect(&enc_key[DPAPI_MAGIC.len()..])?;
+    if aes_key.len() != KEY_LENGTH {
+        return Err(AppError::Crypto("os_crypt AES key is not 32 bytes".into()));
+    }
+
+    if !blob.starts_with(b"v10") || blob.len() < V10_PREFIX + IV_LENGTH + AUTH_TAG_LENGTH {
+        return Err(AppError::Crypto("master.key is not a complete v10 blob".into()));
+    }
+    let nonce = &blob[V10_PREFIX..V10_PREFIX + IV_LENGTH];
+    let sealed = &blob[V10_PREFIX + IV_LENGTH..]; // ciphertext || tag
+    let cipher = Aes256Gcm::new_from_slice(&aes_key)
+        .map_err(|_| AppError::Crypto("invalid os_crypt AES key length".into()))?;
+    let inner = cipher
+        .decrypt(Nonce::from_slice(nonce), sealed)
+        .map_err(|_| AppError::Crypto("os_crypt v10 decryption failed".into()))?;
+
+    let key = BASE64
+        .decode(&inner)
+        .map_err(|e| AppError::Crypto(format!("unwrapped master key is not base64: {e}")))?;
+    if key.len() != KEY_LENGTH {
+        return Err(AppError::Crypto(
+            "unwrapped master key is not 32 bytes".into(),
+        ));
+    }
+    Ok(Zeroizing::new(key))
+}
+
+/// Re-protect a recovered master key as a native DPAPI blob — byte-identical to
+/// what [`create_protected_key`] writes for a fresh key, so the normal runtime
+/// loader reads a migrated Electron key through the standard Windows path.
+#[cfg(windows)]
+pub(crate) fn write_dpapi_protected_key(path: &Path, key: &[u8]) -> Result<()> {
+    let blob = win_dpapi::protect(BASE64.encode(key).as_bytes())?;
+    write_private_file(path, &blob)?;
     Ok(())
 }
 
