@@ -36,6 +36,12 @@ open = "5"
 log = "0.4"
 url = "2"
 
+[dev-dependencies]
+# Same crate + version that tauri-plugin-updater uses to verify minisign
+# signatures, so tests/updater_signature.rs exercises the shipped verification
+# primitive against the exact signature format `tauri signer sign` produces.
+minisign-verify = "0.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 
