@@ -163,3 +163,102 @@ fn create_main_window(app: &mut App) -> tauri::Result<()> {
     window.show()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod startup_tests {
+    //! Automated counterpart to a manual cold start: it runs the *real*
+    //! production bootstrap used by [`setup`] — `CryptoStore::init` followed by
+    //! `database::open` (which applies the schema migrations) — against an
+    //! isolated temporary directory. It never touches a real user profile or
+    //! the legacy Electron data dir (it does not call `data_migration::migrate`,
+    //! which reads `%APPDATA%`). Together with the `data_migration` unit tests
+    //! this proves the on-disk startup path and post-restart persistence.
+
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::crypto::{CryptoInitResult, CryptoStore};
+    use crate::database;
+    use crate::database::accounts::AccountRepository;
+    use crate::models::{AccountFilters, CreateAccountInput};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mailshelf-startup-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cold_start_bootstraps_crypto_and_db_and_persists_across_restart() {
+        let dir = temp_dir("cold");
+        let db_path = dir.join("mailshelf.db");
+
+        // 1. First run: no key exists -> a fresh one is created and written.
+        let (crypto, crypto_result) = CryptoStore::init(&dir);
+        assert_eq!(crypto_result, CryptoInitResult::Created);
+        assert!(
+            dir.join("master.key").exists(),
+            "master.key must be created"
+        );
+
+        // 2. Real on-disk DB open applies the schema migrations.
+        let conn = database::open(&db_path).expect("database::open");
+
+        // 3. Write an account with a password through the production repository.
+        let account = AccountRepository::create(
+            &conn,
+            &crypto,
+            &CreateAccountInput {
+                email: "startup@example.com".to_string(),
+                password: Some("hunter2".to_string()),
+                provider: None,
+                notes: None,
+                tags: None,
+                status: None,
+            },
+        )
+        .unwrap();
+        assert!(account.has_password);
+        drop(conn);
+
+        // 4. Simulate a restart: re-init the key from the same directory and
+        //    reopen the database. The existing key must LOAD, not be recreated.
+        let (crypto2, crypto2_result) = CryptoStore::init(&dir);
+        assert_eq!(crypto2_result, CryptoInitResult::Loaded);
+        let conn2 = database::open(&db_path).expect("database reopen");
+
+        // 5. Data survived, and the stored ciphertext decrypts with the reloaded
+        //    key through the on-demand reveal path.
+        let all = AccountRepository::get_all(&conn2, &AccountFilters::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        let revealed = AccountRepository::reveal_password(&conn2, &crypto2, &account.id).unwrap();
+        assert_eq!(revealed.state, "value");
+        assert_eq!(revealed.password.as_deref(), Some("hunter2"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unreadable_key_is_reported_and_never_deleted() {
+        // Hard security rule: an unreadable/corrupt master.key must yield
+        // `Unreadable` and leave the file on disk untouched so a backup can
+        // recover it — the app must NOT silently create a replacement key.
+        // This is the automated evidence for the migration "key corruption"
+        // scenario (docs/migration.md §13).
+        let dir = temp_dir("unreadable");
+        let key = dir.join("master.key");
+        fs::write(&key, b"not-a-valid-key").unwrap();
+
+        let (_crypto, result) = CryptoStore::init(&dir);
+        assert_eq!(result, CryptoInitResult::Unreadable);
+        assert!(key.exists(), "corrupt key file must not be deleted");
+        assert_eq!(fs::read(&key).unwrap(), b"not-a-valid-key");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+}
