@@ -15,10 +15,10 @@
   "scripts": {
     "dev": "tauri dev",
     "dev:vite": "vite",
-    "build": "tauri build",
+    "build": "tauri build --config src-tauri/tauri.prod.conf.json",
     "build:vite": "tsc && vite build",
     "tauri": "tauri",
-    "dist": "tauri build",
+    "dist": "tauri build --config src-tauri/tauri.prod.conf.json",
     "release": "node scripts/release.mjs",
     "release:beta": "node scripts/release.mjs beta",
     "release:rc": "node scripts/release.mjs rc",
