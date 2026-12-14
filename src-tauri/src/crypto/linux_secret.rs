@@ -73,8 +73,9 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>> {
 fn load_or_create_wrap_key() -> Result<Vec<u8>> {
     // store_status() reports the one-time initialisation result of the
     // platform store (NoStorageFound / locked collection / unsupported
-    // platform all surface here as Err).
-    *Entry::store_status()
+    // platform all surface here as Err). The `?` is the real side effect: it
+    // propagates any initialisation failure; the resolved status value is unused.
+    Entry::store_status()
         .as_ref()
         .map_err(|e| AppError::Crypto(format!("Secret Service unavailable: {e}")))?;
 

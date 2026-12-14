@@ -23,6 +23,7 @@ const LEGACY_APP_NAME: &str = "MailShelf";
 // translated rather than copied. Chromium's `Local State` (Windows) holds the
 // DPAPI-wrapped AES key needed for that translation and is read, never copied.
 const MIGRATABLE_FILES: [&str; 2] = ["settings.json", "salt.bin"];
+#[cfg(windows)]
 const LEGACY_LOCAL_STATE: &str = "Local State";
 
 /// The Electron app's userData directory on this platform, if determinable.
