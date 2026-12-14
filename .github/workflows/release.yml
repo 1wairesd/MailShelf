@@ -74,11 +74,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # macOS: build both architectures explicitly so bundle artifacts land in
-      # per-triple directories. Other platforms build for the host architecture.
+      # macOS: `--target universal-apple-darwin` builds a single binary that
+      # contains BOTH Apple Silicon and Intel slices (both rust targets are
+      # installed above). Tauri's `--target` is a single-value flag, so passing
+      # `--target aarch64 --target x86_64` would only build the last arch and
+      # silently drop the other — the universal triple is the correct mechanism.
       - name: Build (Tauri, macOS universal)
         if: matrix.platform == 'macos'
-        run: npx tauri build --bundles ${{ matrix.bundles }} --target aarch64-apple-darwin --target x86_64-apple-darwin
+        run: npx tauri build --bundles ${{ matrix.bundles }} --target universal-apple-darwin
 
       - name: Build (Tauri)
         if: matrix.platform != 'macos'
@@ -91,8 +94,7 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/release/bundle/appimage/*.AppImage
             src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: warn
