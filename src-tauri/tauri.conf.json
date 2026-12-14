@@ -22,6 +22,10 @@
     "icon": [
       "icons/icon.ico"
     ],
+    "resources": [
+      "license/OFL-Inter.txt",
+      "license/OFL-JetBrainsMono.txt"
+    ],
     "category": "Utility",
     "shortDescription": "A local-first account/email manager",
     "longDescription": "MailShelf is a local-first account/email manager for developers and power users.",
