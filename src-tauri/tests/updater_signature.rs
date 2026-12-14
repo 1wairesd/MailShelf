@@ -2,25 +2,34 @@
 //!
 //! These tests reproduce `tauri-plugin-updater`'s own `verify_signature` exactly
 //! (same `minisign-verify` crate/version pinned in Cargo.lock, same base64 mode,
-//! same `allow_legacy = true`), against the public key embedded in
-//! `tauri.conf.json` and a fixture produced by the real `tauri signer sign` tool.
+//! same `allow_legacy = true`), against a DEDICATED, committed TEST public key
+//! (`tests/fixtures/updater/test-key.pub`) and a fixture signature produced by
+//! the real `tauri signer sign` tool with the matching throwaway private key.
+//!
+//! The key is intentionally NOT read from `tauri.conf.json`: rotating the
+//! production key into the shipped app must never break these tests, and CI must
+//! never need a production private key. Confirming that a *real* release's
+//! artifacts match the embedded production key is a separate gate in
+//! `.github/workflows/release.yml` (via `scripts/verify-update-signature.mjs`).
 //! This proves the shipped verification path accepts genuine signatures and hard-
-//! fails every tamper case before anything would be installed. Combined with the
-//! `src/updater.rs` unit tests (stable/beta endpoints + https transport) this is
-//! the full §3 matrix:
+//! fails every tamper case before anything would be installed:
 //!
 //!   ✔ valid signature      → accepted
 //!   ✘ corrupted signature  → rejected
 //!   ✘ modified payload     → rejected
 //!   ✘ missing signature    → rejected
+//!   ✘ foreign public key   → rejected
 //!   ✔ stable + beta channel endpoints (see src/updater.rs unit tests)
 //!
-//! Regenerate the fixture with the git-ignored TEST key (docs/SIGNING.md):
+//! Regenerate the fixture (the test private key lives only under git-ignored
+//! `src-tauri/keys/`, never the repo):
+//!   npx tauri signer generate -w src-tauri/keys/mailshelf-test.key -p <pw>
+//!   cp src-tauri/keys/mailshelf-test.key.pub \
+//!     src-tauri/tests/fixtures/updater/test-key.pub
 //!   printf 'MailShelf updater signature fixture payload v2.0.0-rc.1\n' \
 //!     > src-tauri/tests/fixtures/updater/payload.bin
 //!   npx tauri signer sign \
-//!     -f src-tauri/keys/mailshelf-updater-temp.key \
-//!     -p mailshelf-temp-only \
+//!     -f src-tauri/keys/mailshelf-test.key -p <pw> \
 //!     src-tauri/tests/fixtures/updater/payload.bin
 
 use std::fs;
@@ -37,15 +46,15 @@ fn fixtures_dir() -> PathBuf {
     manifest_dir().join("tests/fixtures/updater")
 }
 
-/// The base64 pubkey string baked into the shipped app.
-fn embedded_pubkey_b64() -> String {
-    let conf = fs::read_to_string(manifest_dir().join("tauri.conf.json"))
-        .expect("tauri.conf.json must be readable");
-    let json: serde_json::Value =
-        serde_json::from_str(&conf).expect("tauri.conf.json is valid JSON");
-    json["plugins"]["updater"]["pubkey"]
-        .as_str()
-        .expect("plugins.updater.pubkey present")
+/// The dedicated, committed TEST public key (tests/fixtures/updater/test-key.pub).
+/// Deliberately decoupled from `tauri.conf.json`: this signature matrix must stay
+/// green no matter which key is embedded in the shipped app, and CI must never
+/// need a production private key. The matching private key is a throwaway that
+/// lives only under the git-ignored `src-tauri/keys/`.
+fn test_pubkey_b64() -> String {
+    fs::read_to_string(fixtures_dir().join("test-key.pub"))
+        .expect("test-key.pub fixture present — see module doc to regenerate")
+        .trim()
         .to_string()
 }
 
@@ -87,12 +96,8 @@ fn verify_signature(data: &[u8], signature_b64: &str, pubkey_b64: &str) -> Resul
 
 #[test]
 fn valid_signature_is_accepted() {
-    verify_signature(
-        &payload_bytes(),
-        &valid_signature_b64(),
-        &embedded_pubkey_b64(),
-    )
-    .expect("a genuine signature over the payload must verify");
+    verify_signature(&payload_bytes(), &valid_signature_b64(), &test_pubkey_b64())
+        .expect("a genuine signature over the payload must verify");
 }
 
 #[test]
@@ -104,7 +109,7 @@ fn corrupted_signature_is_rejected() {
     let bad: String = chars.into_iter().collect();
     assert_ne!(bad, good);
     assert!(
-        verify_signature(&payload_bytes(), &bad, &embedded_pubkey_b64()).is_err(),
+        verify_signature(&payload_bytes(), &bad, &test_pubkey_b64()).is_err(),
         "a tampered signature must not verify (nothing is installed)"
     );
 }
@@ -116,7 +121,7 @@ fn modified_payload_is_rejected() {
     let last = tampered.len() - 1;
     tampered[last] ^= 0xFF; // flip a bit of the "update file", signature untouched
     assert!(
-        verify_signature(&tampered, &valid_signature_b64(), &embedded_pubkey_b64()).is_err(),
+        verify_signature(&tampered, &valid_signature_b64(), &test_pubkey_b64()).is_err(),
         "a modified update file must fail signature verification"
     );
 }
@@ -124,23 +129,23 @@ fn modified_payload_is_rejected() {
 #[test]
 fn missing_signature_is_rejected() {
     // No signature at all (empty manifest field).
-    assert!(verify_signature(&payload_bytes(), "", &embedded_pubkey_b64()).is_err());
+    assert!(verify_signature(&payload_bytes(), "", &test_pubkey_b64()).is_err());
     // A garbage, non-signature blob.
     assert!(verify_signature(
         &payload_bytes(),
         "not-a-minisign-signature",
-        &embedded_pubkey_b64()
+        &test_pubkey_b64()
     )
     .is_err());
 }
 
 #[test]
 fn foreign_key_does_not_verify_the_payload() {
-    // A signature made with a different keypair must never satisfy the embedded
-    // pubkey — this is the supply-chain guarantee the release relies on. The temp
-    // pubkey is the ONLY one the fixture is valid under; feeding a well-formed but
-    // different base64 pubkey must fail cleanly rather than panic.
-    let mut other = embedded_pubkey_b64();
+    // A signature made with a different keypair must never satisfy the test
+    // pubkey — this is the supply-chain guarantee the release relies on. The
+    // committed test pubkey is the ONLY one the fixture is valid under; feeding a
+    // well-formed but different base64 pubkey must fail cleanly rather than panic.
+    let mut other = test_pubkey_b64();
     // Corrupt the decoded comment/key so it is no longer the trusted key, while
     // staying decodable-failure territory; the assertion is just "is rejected".
     let mut raw = STANDARD.decode(&other).unwrap();

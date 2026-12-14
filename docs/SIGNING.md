@@ -21,21 +21,30 @@ installing anything.
 - The private signing key is **never** committed. `src-tauri/keys/`, `*.key`,
   `*.pem`, `*.p12`, `*.p8` are git-ignored.
 
-## Current key in the repo: TEST-ONLY
+## Keys in the repo today
 
-The public key currently embedded in `tauri.conf.json` corresponds to a
-throwaway keypair generated only to exercise the signing pipeline locally:
+There are two throwaway, non-production minisign keys and it is important not to
+confuse them:
 
-```
-dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBCOTc2NzFFRUY2RUIyOTkK...
-```
+1. **Temp build key** (`0B97671EEF6EB299`) — *currently embedded* in
+   `tauri.conf.json` under `plugins.updater.pubkey`. It exists only so
+   `npm run build` can produce signed artifacts while the signing pipeline is
+   exercised locally. Private half: `src-tauri/keys/mailshelf-updater-temp.key`
+   (git-ignored, password `mailshelf-temp-only`). **This key must be replaced with
+   the production public key before any public release** — and `release.yml`
+   enforces it: the "Reject test-only updater signing key" step hard-fails any tag
+   whose embedded pubkey still equals this temp key, so it can never ship.
 
-**This key MUST be replaced with the production public key before any public
-release is published.** Its private half lives at
-`src-tauri/keys/mailshelf-updater-temp.key` (git-ignored) with the throwaway
-password `mailshelf-temp-only`, used only so `npm run build` can produce signed
-artifacts during verification. Do not reuse it, and do not publish installers
-signed with it to end users.
+2. **Signature-test key** (`929FE1FD8D042AEE`) — committed *public* at
+   `src-tauri/tests/fixtures/updater/test-key.pub`, alongside the fixture signature
+   `payload.bin.sig` produced by the real `tauri signer sign` tool. It is used only
+   by `src-tauri/tests/updater_signature.rs`, which reads **this fixture key, never
+   `tauri.conf.json`**. That decoupling guarantees: (a) swapping the production key
+   into the shipped app can never break `cargo test`, and (b) normal CI needs **no
+   production private key**. This key is a permanent test fixture — do **not**
+   replace it when you rotate production keys. Regenerate it only via the steps in
+   the test's module header (its private half stays under git-ignored
+   `src-tauri/keys/`).
 
 ## Creating PRODUCTION signing keys
 
@@ -88,18 +97,35 @@ Notes:
 
 ### Verify the wiring before the first real release
 
-On a throwaway branch/tag you can confirm the whole chain without shipping to
-users:
+The chain has two independent, self-contained checks — neither needs a production
+private key in CI:
 
-```sh
-# 1. Sign a dummy file with the production private key and confirm it verifies
-#    against the public key you just put in tauri.conf.json:
-echo test > /tmp/probe.bin
-npx tauri signer sign -f ~/secrets/mailshelf-updater.key -p '<passphrase>' /tmp/probe.bin
-# 2. The in-app updater runs src-tauri/tests/updater_signature.rs (minisign
-#    verify against the embedded pubkey) as part of `cargo test` — keep it green.
-cd src-tauri && cargo test updater_signature
-```
+1. **Signature matrix (`cargo test`).** `src-tauri/tests/updater_signature.rs`
+   reproduces the exact `minisign-verify` path the shipped updater uses, but against
+   the committed **test** key — so it stays green no matter which production key is
+   embedded and needs no secret. Keep it green:
+
+   ```sh
+   cd src-tauri && cargo test --test updater_signature
+   ```
+
+2. **Real-artifact gate (`verify-update-signature.mjs`).** Once you have actual
+   signed build output, confirm it verifies against the *production* public key
+   baked into `tauri.conf.json`. This is the same command `release.yml` runs before
+   it is allowed to publish, so it uses **only the public key** (never a private
+   key):
+
+   ```sh
+   # build signed installers with the strict production config + production key
+   npx tauri build --config src-tauri/tauri.prod.conf.json
+   node scripts/verify-update-signature.mjs \
+     --dir src-tauri/target/release/bundle/nsis \
+     --require windows-x86_64
+   ```
+
+   It exits non-zero if any artifact's signature does not verify against the
+   embedded key, if a required platform is missing, or if an unexpected-platform
+   artifact slipped in.
 
 ### Secure storage of the private key
 
@@ -113,6 +139,37 @@ cd src-tauri && cargo test updater_signature
   passphrase-protected password manager entry). Recovery depends on it.
 - Restrict who can read the secrets; rotate the *public* key in the app only by
   shipping a new app version (old versions keep trusting the old key).
+
+## Release build & publication safety gates
+
+`release.yml` is hardened so a mis-configured or partially-failed build can never
+become a public release:
+
+- **Strict production CSP on every artifact.** The local `npm run build` /
+  `npm run dist` scripts *and* the CI builds all run
+  `tauri build --config src-tauri/tauri.prod.conf.json`, which layers the
+  production CSP over the permissive dev default. A release built without that flag
+  is not what CI produces, and CI will not produce unsigned/published output that
+  way.
+- **Test-key guard.** Before anything builds, the workflow rejects a
+  `tauri.conf.json` that still embeds the temp build key (see *Keys in the repo
+  today*).
+- **Build-success gate.** The Publish job runs `if: needs.build.result == 'success'`,
+  so a failed or missing platform build creates **no** release at all (not even a
+  draft) — packaging failures cannot accidentally publish.
+- **Independent signature verification before publishing.** After downloading the
+  artifacts the Publish job runs
+  `node scripts/verify-update-signature.mjs --dir artifacts --require windows-x86_64`
+  using **only** the embedded public key. It fails the job — before any asset is
+  uploaded — unless every required artifact's signature verifies, every required
+  platform is present, and no unexpected-platform artifact is included. The release
+  is created `draft: false` only after this gate passes.
+- **Windows-first rollout.** The matrix currently builds/publishes Windows only
+  (`--require windows-x86_64`), so the updater manifest contains exactly
+  `windows-x86_64`. The Linux and macOS matrix entries are commented out in
+  `release.yml` until their runtime and 1.x→2.0 migration paths are validated;
+  re-enabling one means uncommenting it **and** adding its platform key to the
+  gate's `--require` so the manifest and the gate always agree.
 
 ## Release channels
 
@@ -141,7 +198,10 @@ A manifest looks like:
 ```
 
 `scripts/release.mjs` + `.github/workflows/release.yml` generate and upload the
-correct manifest (and its `.sig` files) per channel.
+correct manifest (and its `.sig` files) per channel. For the current Windows-first
+RC the manifest lists only `windows-x86_64`; the `darwin-*`/`linux-*` keys appear
+only once those platforms are re-enabled in `release.yml` (and added to the
+publication gate's `--require`).
 
 ## Platform behaviour on install
 

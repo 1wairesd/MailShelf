@@ -4,13 +4,22 @@ name: Build and Release
 # One command to release everything:
 #   git tag v1.2.3 && git push origin v1.2.3
 #
-# Builds are produced with the Tauri CLI (`tauri build`) and every installer is
+# Builds run `tauri build --config src-tauri/tauri.prod.conf.json` so every
+# production artifact ships the STRICT production CSP, and each installer is
 # signed with the minisign key configured as `TAURI_UPDATER_PRIVATE_KEY` (+
 # `TAURI_UPDATER_PRIVATE_KEY_PASSWORD`) repository secrets — required because
-# `bundle.createUpdaterArtifacts = true`. After the release is published, an
-# updater manifest (`latest.json` for stable, `beta.json` for prereleases, also
+# `bundle.createUpdaterArtifacts = true`. Before ANY public release is created,
+# the Publish job independently re-verifies every uploaded artifact's signature
+# against the PUBLIC key embedded in `src-tauri/tauri.conf.json`
+# (scripts/verify-update-signature.mjs); a missing/mis-signed/wrong-platform
+# artifact fails the job instead of publishing. Once published, an updater
+# manifest (`latest.json` for stable, `beta.json` for prereleases, also
 # mirrored onto the rolling `beta` tag) is attached so the in-app
 # tauri-plugin-updater can fetch, verify and install updates. See docs/SIGNING.md.
+#
+# Windows-first: this pipeline currently builds and publishes ONLY the Windows
+# installer. Linux/macOS are gated off until their runtime + 1.x→2.0 migration
+# paths are validated end-to-end (see the matrix and the signature gate below).
 
 on:
   push:
@@ -29,16 +38,21 @@ jobs:
     strategy:
       fail-fast: false   # don't cancel other platforms if one fails
       matrix:
+        # Windows-first rollout: the initial public 2.0.0 RC ships Windows only.
+        # Linux and macOS stay disabled until their runtime + 1.x→2.0 migration
+        # paths are validated. To re-enable, uncomment an entry below AND widen
+        # the `--require` list in the Publish job's signature gate to match, so
+        # the manifest and the gate always agree on the intended platforms.
         include:
           - os: windows-latest
             platform: windows
             bundles: nsis
-          - os: macos-latest
-            platform: macos
-            bundles: app,dmg
-          - os: ubuntu-latest
-            platform: linux
-            bundles: appimage,deb
+          # - os: macos-latest
+          #   platform: macos
+          #   bundles: app,dmg
+          # - os: ubuntu-latest
+          #   platform: linux
+          #   bundles: appimage,deb
 
     runs-on: ${{ matrix.os }}
     name: Build · ${{ matrix.platform }}
@@ -108,19 +122,21 @@ jobs:
       # installed above). Tauri's `--target` is a single-value flag, so passing
       # `--target aarch64 --target x86_64` would only build the last arch and
       # silently drop the other — the universal triple is the correct mechanism.
+      # `--config src-tauri/tauri.prod.conf.json` overrides the dev CSP with the
+      # strict production CSP; it is MANDATORY for every published artifact.
       - name: Build (Tauri, macOS universal)
         if: matrix.platform == 'macos'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles ${{ matrix.bundles }} --target universal-apple-darwin
+        run: npx tauri build --config src-tauri/tauri.prod.conf.json --bundles ${{ matrix.bundles }} --target universal-apple-darwin
 
       - name: Build (Tauri)
         if: matrix.platform != 'macos'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles ${{ matrix.bundles }}
+        run: npx tauri build --config src-tauri/tauri.prod.conf.json --bundles ${{ matrix.bundles }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -144,7 +160,11 @@ jobs:
     name: Publish Release
     needs: build
     runs-on: ubuntu-latest
-    if: always() && needs.build.result != 'cancelled'
+    # Publication is attempted ONLY when EVERY matrix build succeeded. A packaging
+    # failure therefore creates no release at all (public or draft) — it cannot
+    # accidentally publish. On top of that, the signature gate below must pass
+    # before a single asset is uploaded.
+    if: needs.build.result == 'success'
 
     steps:
       - name: Checkout (for package.json version check)
@@ -169,12 +189,31 @@ jobs:
       - name: List artifacts
         run: find artifacts -type f | sort
 
+      # Hard publication gate (docs/SIGNING.md): independently re-verify that
+      # every downloaded updater artifact's minisign signature checks out against
+      # the PUBLIC key embedded in src-tauri/tauri.conf.json, that the required
+      # platforms are present, and that NO unexpected-platform artifact slipped
+      # in. This uses only the public key — never a private key — so it is safe
+      # in CI. Any failure exits non-zero and blocks the release below.
+      # Windows-first: only windows-x86_64 is required today. When a platform is
+      # re-enabled in the build matrix, add it here so the manifest stays exact.
+      - name: Verify updater artifacts & signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-update-signature.mjs \
+            --dir artifacts \
+            --config src-tauri/tauri.conf.json \
+            --require windows-x86_64
+
       - name: Create Release and upload assets
         uses: softprops/action-gh-release@v2
         with:
           name: "MailShelf ${{ github.ref_name }}"
           tag_name: ${{ github.ref_name }}
-          draft: ${{ needs.build.result != 'success' }}
+          # Reached only after a fully-successful build AND a passing signature
+          # gate, so a genuine public (non-draft) release is safe here.
+          draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: false
@@ -199,7 +238,6 @@ jobs:
       #             rolling `beta` tag, so the app's fixed beta URL always
       #             serves the newest beta.
       - name: Generate and attach updater manifest
-        if: needs.build.result == 'success'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

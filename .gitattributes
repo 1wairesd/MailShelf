@@ -4,3 +4,4 @@
 # signature on Linux CI. Mark them binary to keep identical bytes everywhere.
 src-tauri/tests/fixtures/updater/payload.bin binary
 src-tauri/tests/fixtures/updater/payload.bin.sig binary
+src-tauri/tests/fixtures/updater/test-key.pub binary
