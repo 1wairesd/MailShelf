@@ -7,6 +7,8 @@
 //! 4. shared state, main window,
 //! 5. scheduler and periodic update checks.
 
+#[cfg(test)]
+mod bench;
 mod commands;
 mod crypto;
 mod data_migration;

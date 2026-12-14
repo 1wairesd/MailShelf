@@ -139,7 +139,7 @@ pub async fn data_import(app: AppHandle) -> Result<ImportExportResult> {
 
 /// Parses and validates a raw JSON import payload.
 /// Accepts `{ version, accounts: [...] }` or a bare array.
-fn parse_import_file(path: &std::path::Path) -> Result<Vec<CreateAccountInput>> {
+pub(crate) fn parse_import_file(path: &std::path::Path) -> Result<Vec<CreateAccountInput>> {
     let metadata = fs::metadata(path)?;
     if metadata.len() > MAX_IMPORT_FILE_SIZE {
         return Err(AppError::validation("File too large (max 50MB)"));
