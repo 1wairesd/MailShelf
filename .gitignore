@@ -8,6 +8,10 @@ release/
 src-tauri/target/
 src-tauri/gen/
 
+# MailShelf is desktop-only; `tauri icon` also emits mobile sets we do not ship.
+src-tauri/icons/android/
+src-tauri/icons/ios/
+
 # Signing keys must NEVER be committed (temp test keys live here; production keys
 # live only in the release secret store — see docs/SIGNING.md)
 src-tauri/keys/
